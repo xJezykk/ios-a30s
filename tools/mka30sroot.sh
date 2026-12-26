@@ -4,9 +4,12 @@
 #   mka30sroot.sh OUT.img [SIZE]
 #
 # The output is an image only. It is never written to a phone partition by
-# this script. The image is intended for the eMMC root path:
+# this script. It is intended for the eMMC root path:
 #
-#   rd=emmcroot0 emmcroot=userdata
+#   rd=ufsroot0 ufsroot=userdata [ufsrw=1 rootrw=1]
+#
+# For a full iOS root image built from Apple's IPSW DMGs on macOS (including
+# /a30sfix.manifest and the first-boot fixer), use tools/mkroot.py.
 #
 # The host must provide a writable HFS+ mount implementation. WSL installations
 # without loop-device support cannot populate HFS+ images and are rejected.

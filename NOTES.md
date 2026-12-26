@@ -837,10 +837,41 @@ rd=md0 ignition_level=1 wdt=-1` style; console = sweetfbcon on fb.
   corresponds to `CLKSEL=0x03040000`; with `CLKDIV=4`, the eMMC clock is
   inferred as about 24.98 MHz, below the legacy 26 MHz limit. These rates
   have not been independently measured at XNU entry.
-- `xnu/patches/0088-a30s-dwmmc-emmc.patch` adds a polled PIO block driver
-  and `rd=emmcroot0` routing. It reads a GPT-selected partition
-  (`emmcroot=`, default `userdata`), validates the GPT CRCs and bounds,
-  and is read-only unless `emmcw=1` is supplied. Every write is checked
-  against the selected partition. The patch has not been compiled with the
-  complete XNU build environment or run on the phone. Do not enable writes
-  on the Android `userdata` partition during bring-up.
+- `xnu/patches/0088-a30s-dwmmc-emmc.patch` originally added a standalone
+  polled PIO block device with its own root-device routing. That standalone
+  layout was superseded on 2026-12-26 by the A40-style `a30s_blk.c` +
+  `sweet_ufs.c` integration described below; the patch has not yet been
+  compiled by CI or run on the phone. Do not enable writes on the Android
+  `userdata` partition during bring-up.
+
+### A30s root integration via sweet_ufs (2026-12-26)
+
+- Patch 0088 now adds `bsd/dev/a30s_blk.c` (registered in `bsd/conf/files`)
+  and makes upstream `bsd/dev/sweet_ufs.c` use it when `/arm-io/dwmmc0` is
+  present. The ADT's SOC-relative `reg[0]` (`0x12500000`) is translated with
+  `pe_arm_get_soc_base_phys()` to physical `0x13500000`. The polled DW-MMC
+  PIO backend reuses S-Boot's controller/card state, disables internal DMA,
+  handles 64-bit FIFO transfers (`HCON=0x08E42541`), and issues CMD17/18/24/25
+  in at most 256-sector chunks with auto-stop.
+- `sweet_ufs_init()` probes the controller with the shared 1 MiB bounce buffer,
+  finds the GPT partition named by `ufsroot=` (default `userdata`) using
+  512-byte device sectors, converts its bounds to 4 KiB blocks, and exposes
+  the existing upstream `ufsroot0`/`rufsroot0` device for `rd=ufsroot0`.
+  Writes require `ufsrw=1` (plus `rootrw=1` for a read-write root) and remain
+  bounded to the selected partition in `sweet_ufs.c`; `ufs_sync_cache()` is a
+  no-op for eMMC.
+- Patch 0089 keeps only the SWEET-only root selection and mount diagnostics in
+  `bsd_init.c`/`vfs_subr.c`; the obsolete `emmcroot0`/`sweet_emmc_rootdev`
+  IOKit handoff hunk is gone. Patch 0086's opt-in `emmcprobe=1` read-only
+  register snapshot remains separately.
+- Root tooling was ported from A40: `tools/mkroot.py` builds the HFS+ image
+  from the three iPhone X 16.7.16 DMGs on macOS, records `/a30sfix.manifest`,
+  and installs `fixer/launchd.a30sfix` from `fixer/a30sfix.c` at
+  `/usr/appleinternal/sbin/launchd.a30sfix`. The fixer boot adds
+  `launchdsuffix=a30sfix`; after it applies the manifest and halts, the normal
+  boot uses `rd=ufsroot0 ufsroot=userdata ufsrw=1 rootrw=1 ... cpus=1`.
+- Local checks: both rewritten patches apply cleanly on the pinned XNU tree
+  after upstream 0001-0081 and local 0082-0087; `tools/validate-repo.py` and
+  `tools/test_emmc_adt.py` cover the repository/patch/tooling invariants (see
+  `docs/EMMC_BRINGUP.md`). CI kernel compilation and any phone flash remain
+  pending, and flashing requires separate explicit approval.

@@ -25,3 +25,18 @@ Built on GitHub's macOS arm64 runners by `.github/workflows/xnu.yml`, using
   kernel in place of the downloaded artifact.
 
 Fetch a run's kernel artifact: `gh run download -R <owner>/ios-a30s -n xnu-kernel-<workflow-commit-sha> -D xnu/out`
+
+## A30s payload command line
+
+Generate the A30s ADT and payload with the 4 KiB / Cortex-A53 kernel from a
+verified CI run:
+
+```bash
+python3 tools/mkadt-a30s.py a30s.adt
+python3 tools/mkpayload.py xnu/out/kernel.development.sweet a30s.adt payload.bin --cmdline \
+  'debug=0xc keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 cpus=1 sweetusb=0 sweetbattery=0 sweetfb_hz=30 sweetfb_noconsole=1'
+```
+
+For the first (fixer) boot add `launchdsuffix=a30sfix`; see
+[docs/EMMC_BRINGUP.md](../docs/EMMC_BRINGUP.md) for the root-image and
+first-boot sequence.

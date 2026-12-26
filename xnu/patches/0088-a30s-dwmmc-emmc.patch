@@ -1,171 +1,155 @@
-diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
-index 13d1c2f..149b6b9 100644
---- a/bsd/dev/sweet_emmc.c
-+++ b/bsd/dev/sweet_emmc.c
-@@ -1,80 +1,884 @@
- /*
-- * A30s DW-MMC handoff probe. This first stage is intentionally read-only:
-- * it records the controller state left by SBOOT and does not reset the host,
-- * change clocks, issue card commands, access the FIFO, or write media.
-- * Enable with boot-arg emmcprobe=1. A functioning root driver requires a
-- * separately validated Exynos clock/host initialization path.
-+ * A30s Samsung DW-MMC0 eMMC block device.
+diff --git a/bsd/conf/files b/bsd/conf/files
+index ecf62bb..c139799 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -105,6 +105,7 @@ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
++bsd/dev/a30s_blk.c			standard
+ bsd/dev/sweet_emmc.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+diff --git a/bsd/dev/a30s_blk.c b/bsd/dev/a30s_blk.c
+new file mode 100644
+index 0000000..00a52ed
+--- /dev/null
++++ b/bsd/dev/a30s_blk.c
+@@ -0,0 +1,471 @@
++/*
++ * A30s block backend for bsd/dev/sweet_ufs.c (same 4 KiB "device block"
++ * interface and the same 1 MiB bounce buffer as the UFS path):
 + *
-+ * This uses polled PIO and the live bootloader clock source. Writes are
-+ * disabled unless emmcw=1 is supplied, and are always confined to the
-+ * GPT partition selected by emmcroot= (default: userdata).
-  */
- #if defined(ARM64_BOARD_CONFIG_SWEET)
- #include <sys/param.h>
- #include <sys/systm.h>
-+#include <sys/buf.h>
-+#include <sys/conf.h>
-+#include <sys/disk.h>
++ *   - Exynos 7904 eMMC (Synopsys DesignWare MSHC, dwmmc0 at 0x13500000,
++ *     described by /arm-io/dwmmc0 with SOC-relative reg). S-Boot leaves the
++ *     controller clocked and the card in the transfer state after loading
++ *     boot.img, so nothing is (re)initialised: the driver only disables the
++ *     internal DMA, resets the FIFO and moves data by PIO with multi-block
++ *     CMD18 / CMD25 (+ auto stop). Card is sector addressed (eMMC > 2 GB),
++ *     512-byte sectors.
++ *
++ * Everything is polled; no interrupts are used.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
 +#include <sys/errno.h>
-+#include <sys/proc.h>
-+#include <sys/uio.h>
-+#include <miscfs/devfs/devfs.h>
 +#include <kern/clock.h>
-+#include <kern/locks.h>
- #include <machine/machine_routines.h>
- #include <pexpert/pexpert.h>
- #include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <machine/machine_routines.h>
 +#include <libkern/libkern.h>
- 
- extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
- 
--#define EMMC_REG_SIZE   0x2000u
--#define EMMC_CTRL       0x00u
--#define EMMC_PWREN      0x04u
--#define EMMC_CLKDIV     0x08u
--#define EMMC_CLKSRC     0x0cu
--#define EMMC_CLKENA     0x10u
--#define EMMC_CTYPE      0x18u
--#define EMMC_CMD        0x2cu
--#define EMMC_MINTSTS    0x40u
--#define EMMC_RINTSTS    0x44u
--#define EMMC_STATUS     0x48u
--#define EMMC_CDETECT    0x50u
--#define EMMC_VERID      0x6cu
--#define EMMC_HCON       0x70u
--#define EMMC_UHS        0x74u
--#define EMMC_BMOD       0x80u
--#define EMMC_DBADDR     0x88u
--#define EMMC_IDSTS      0x8cu
-+#define EMMC_SOC_BASE           0x01000000u
-+#define EMMC_REG_SIZE           0x2000u
-+#define EMMC_FIFO_OFFSET        0x200u
-+#define EMMC_MAX_BLOCKS         128u
-+#define EMMC_BLOCK_SIZE         512u
-+#define EMMC_MAX_XFER           (EMMC_MAX_BLOCKS * EMMC_BLOCK_SIZE)
-+#define EMMC_TIMEOUT_NS         (2ull * NSEC_PER_SEC)
-+#define EMMC_READY_NS           (5ull * NSEC_PER_SEC)
 +
-+#define REG_CTRL                0x000
-+#define REG_PWREN               0x004
-+#define REG_CLKDIV              0x008
-+#define REG_CLKENA              0x010
-+#define REG_TMOUT               0x014
-+#define REG_CTYPE               0x018
-+#define REG_BLKSIZ              0x01c
-+#define REG_BYTCNT              0x020
-+#define REG_CMD                 0x02c
-+#define REG_INTMASK             0x024
-+#define REG_RINTSTS             0x044
-+#define REG_STATUS              0x048
-+#define REG_FIFOTH              0x04c
-+#define REG_VERID               0x06c
-+#define REG_HCON                0x070
-+#define REG_UHS                 0x074
-+#define REG_CLKSEL              0x0a8
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t pe_arm_get_soc_base_phys(void);
 +
-+#define CMD_START               (1u << 31)
-+#define CMD_INIT                (1u << 15)
-+#define CMD_STOP_ABORT          (1u << 14)
-+#define CMD_WAIT_PRVDATA        (1u << 13)
-+#define CMD_UPDATE_CLOCK        (1u << 21)
-+#define CMD_WRITE               (1u << 10)
-+#define CMD_DATA_EXPECT         (1u << 9)
-+#define CMD_RESP_CRC            (1u << 8)
-+#define CMD_RESP_LONG           (1u << 7)
-+#define CMD_RESP_EXPECT         (1u << 6)
++#define BLK4K           4096u
++#define SECT            512u
++#define SECT_PER_BLK    (BLK4K / SECT)
++
++int a30s_blk_kind;                      /* 0 none, 1 dwmmc */
++static vm_offset_t a30s_regs;
++static vm_offset_t a30s_bounce;         /* VA of the shared 1 MiB bounce buffer */
++static uint64_t a30s_bounce_pa;
++static uint32_t a30s_bounce_size;
++
++static inline uint32_t
++r32(uint32_t off)
++{
++	return *(volatile uint32_t *)(a30s_regs + off);
++}
++
++static inline void
++w32(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(a30s_regs + off) = v;
++}
++
++static bool
++timed_out(uint64_t deadline)
++{
++	return mach_absolute_time() > deadline;
++}
++
++static uint64_t
++deadline_ms(uint32_t ms)
++{
++	uint64_t t;
++	nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &t);
++	return mach_absolute_time() + t;
++}
++
++/* ------------------------------------------------------------------ */
++/* DesignWare MSHC (dw_mmc), register offsets from Linux dw_mmc.h      */
++
++#define DW_CTRL         0x000
++#define DW_CLKENA       0x010
++#define DW_TMOUT        0x014
++#define DW_CTYPE        0x018
++#define DW_BLKSIZ       0x01c
++#define DW_BYTCNT       0x020
++#define DW_INTMASK      0x024
++#define DW_CMDARG       0x028
++#define DW_CMD          0x02c
++#define DW_RESP0        0x030
++#define DW_MINTSTS      0x040
++#define DW_RINTSTS      0x044
++#define DW_STATUS       0x048
++#define DW_FIFOTH       0x04c
++#define DW_VERID        0x06c
++#define DW_BMOD         0x080
++#define DW_IDINTEN      0x090
++#define DW_CLKSEL       0x0a8
++
++#define CTRL_RESET              (1u << 0)
++#define CTRL_FIFO_RESET         (1u << 1)
++#define CTRL_DMA_RESET          (1u << 2)
 +#define CTRL_INT_ENABLE         (1u << 4)
 +#define CTRL_DMA_ENABLE         (1u << 5)
 +#define CTRL_USE_IDMAC          (1u << 25)
 +
-+#define INT_DATA_OVER           (1u << 3)
++#define CMD_START               (1u << 31)
++#define CMD_USE_HOLD_REG        (1u << 29)
++#define CMD_PRV_DAT_WAIT        (1u << 13)
++#define CMD_SEND_STOP           (1u << 12)
++#define CMD_DAT_WR              (1u << 10)
++#define CMD_DAT_EXP             (1u << 9)
++#define CMD_RESP_CRC            (1u << 8)
++#define CMD_RESP_EXP            (1u << 6)
++
++#define INT_EBE                 (1u << 15)      /* end-bit error (read) / write no CRC */
++#define INT_ACD                 (1u << 14)      /* auto command done */
++#define INT_SBE                 (1u << 13)      /* start-bit / busy clear */
++#define INT_HLE                 (1u << 12)
++#define INT_FRUN                (1u << 11)
++#define INT_HTO                 (1u << 10)
++#define INT_DRTO                (1u << 9)
++#define INT_RTO                 (1u << 8)
++#define INT_DCRC                (1u << 7)
++#define INT_RCRC                (1u << 6)
++#define INT_RXDR                (1u << 5)
++#define INT_TXDR                (1u << 4)
++#define INT_DTO                 (1u << 3)
 +#define INT_CMD_DONE            (1u << 2)
-+#define INT_ERRORS              0x0000bfc2u
-+#define STATUS_DATA_BUSY        (1u << 9)
-+#define STATUS_FIFO_FULL        (1u << 3)
-+#define STATUS_FIFO_EMPTY       (1u << 2)
-+#define STATUS_FIFO_COUNT(v)    (((v) >> 17) & 0x1fffu)
++#define INT_RESP_ERR            (1u << 1)
++#define INT_DATA_ERR            (INT_EBE | INT_SBE | INT_HLE | INT_FRUN | INT_DCRC | INT_DRTO)
++#define INT_CMD_ERR             (INT_RTO | INT_RCRC | INT_RESP_ERR | INT_HLE)
 +
-+#define RSP_R1                  (CMD_RESP_EXPECT | CMD_RESP_CRC)
-+#define RSP_R1B                 RSP_R1
-+#define RSP_R2                  (CMD_RESP_EXPECT | CMD_RESP_CRC | CMD_RESP_LONG)
-+#define R1_ERROR_MASK           0xffff8000u
-+#define R1_SWITCH_ERROR         (1u << 7)
++#define STATUS_FIFO_COUNT(s)    (((s) >> 17) & 0x1fff)
++#define STATUS_BUSY             (1u << 9)
 +
-+static struct {
-+	vm_offset_t regs;
-+	uint64_t card_sectors;
-+	uint64_t first_sector;
-+	uint64_t partition_sectors;
-+	uint8_t ext_csd[EMMC_BLOCK_SIZE];
-+	uint32_t secsize;
-+	int bmajor, cmajor;
-+	dev_t bdev;
-+	bool writable;
-+	bool ready;
-+} se;
-+
-+static uint8_t emmc_gpt_sector[EMMC_BLOCK_SIZE];
-+static uint8_t emmc_gpt_entries[EMMC_MAX_XFER];
-+static uint8_t emmc_bounce[EMMC_MAX_XFER + EMMC_BLOCK_SIZE];
-+
-+static LCK_GRP_DECLARE(sweet_emmc_grp, "sweet_emmc");
-+static LCK_MTX_DECLARE(sweet_emmc_lock, &sweet_emmc_grp);
-+
-+static inline uint32_t
-+emmc_rd(uint32_t off)
-+{
-+	return *(volatile uint32_t *)(se.regs + off);
-+}
-+
-+static inline void
-+emmc_wr(uint32_t off, uint32_t value)
-+{
-+	*(volatile uint32_t *)(se.regs + off) = value;
-+}
- 
- static uint32_t
--emmc_read(volatile uint8_t *base, uint32_t offset)
-+emmc_crc32(const uint8_t *data, uint32_t length)
-+{
-+	uint32_t crc = 0xffffffffu;
-+	while (length--) {
-+		crc ^= *data++;
-+		for (unsigned bit = 0; bit < 8; bit++) {
-+			crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
-+		}
-+	}
-+	return ~crc;
-+}
-+
-+static uint64_t
-+emmc_deadline(uint64_t ns)
-+{
-+	uint64_t ticks;
-+	nanoseconds_to_absolutetime(ns, &ticks);
-+	return mach_absolute_time() + ticks;
-+}
++static uint32_t dw_data;                /* FIFO offset: 0x100 before 2.40a, else 0x200 */
++static uint32_t dw_fifo_words;          /* FIFO depth in entries (32 or 64 bit) */
++static bool dw_hold;                    /* CMD_USE_HOLD_REG like the bootloader */
++static bool dw_fifo64;                  /* HCON H_DATA_WIDTH = 64 bit (Exynos) */
++static uint32_t dw_rca = 1;
++uint32_t a30s_mmc_diag[8];              /* shown by the persistent log / panics */
 +
 +static int
-+emmc_wait_clear(uint32_t off, uint32_t mask, uint64_t deadline)
++dw_wait_cmd_taken(void)
 +{
-+	while (emmc_rd(off) & mask) {
-+		if (mach_absolute_time() >= deadline) {
++	uint64_t dl = deadline_ms(500);
++	while (r32(DW_CMD) & CMD_START) {
++		if (timed_out(dl)) {
 +			return ETIMEDOUT;
 +		}
 +	}
@@ -173,801 +157,480 @@ index 13d1c2f..149b6b9 100644
 +}
 +
 +static int
-+emmc_wait_not_busy(uint64_t deadline)
++dw_wait_not_busy(uint32_t ms)
 +{
-+	while (emmc_rd(REG_STATUS) & STATUS_DATA_BUSY) {
-+		if (mach_absolute_time() >= deadline) {
++	uint64_t dl = deadline_ms(ms);
++	while (r32(DW_STATUS) & STATUS_BUSY) {
++		if (timed_out(dl)) {
 +			return ETIMEDOUT;
 +		}
 +	}
 +	return 0;
 +}
 +
++/* Issue a command; for data commands the caller moves the FIFO afterwards. */
 +static int
-+emmc_update_clock(void)
++dw_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t *resp)
 +{
-+	uint64_t deadline = emmc_deadline(EMMC_TIMEOUT_NS);
-+	emmc_wr(REG_CMD, CMD_START | CMD_UPDATE_CLOCK);
-+	return emmc_wait_clear(REG_CMD, CMD_START, deadline);
-+}
-+
-+static int
-+emmc_set_clock_divider(uint32_t divider)
-+{
-+	uint32_t enabled = emmc_rd(REG_CLKENA);
-+	int error;
-+
-+	emmc_wr(REG_CLKENA, enabled & ~1u);
-+	if ((error = emmc_update_clock()) != 0) {
-+		return error;
++	int e = dw_wait_not_busy(1000);
++	if (e && !(flags & CMD_DAT_EXP)) {
++		/* busy only matters for commands that wait for previous data */
 +	}
-+	emmc_wr(REG_CLKDIV, divider);
-+	if ((error = emmc_update_clock()) != 0) {
-+		return error;
++	w32(DW_RINTSTS, 0xffffffff);
++	w32(DW_CMDARG, arg);
++	__builtin_arm_dsb(0xf);
++	w32(DW_CMD, CMD_START | (dw_hold ? CMD_USE_HOLD_REG : 0) | flags | (idx & 0x3f));
++	if ((e = dw_wait_cmd_taken())) {
++		a30s_mmc_diag[0] = 0xC0DE0000 | idx;
++		return e;
 +	}
-+	emmc_wr(REG_CLKENA, enabled | 1u);
-+	return emmc_update_clock();
-+}
-+
-+static int
-+emmc_cmd(uint32_t index, uint32_t argument, uint32_t flags, uint32_t *response)
-+{
-+	uint64_t deadline = emmc_deadline(EMMC_TIMEOUT_NS);
-+	uint32_t status;
-+	int error;
-+
-+	emmc_wr(REG_RINTSTS, 0xffffffffu);
-+	emmc_wr(0x028, argument);
-+	emmc_wr(REG_CMD, CMD_START | flags | (index & 0x3fu));
-+	if ((error = emmc_wait_clear(REG_CMD, CMD_START, deadline)) != 0) {
-+		return error;
-+	}
-+	for (;;) {
-+		status = emmc_rd(REG_RINTSTS);
-+		if (status & INT_ERRORS) {
-+			return EIO;
-+		}
-+		if (status & INT_CMD_DONE) {
-+			break;
-+		}
-+		if (mach_absolute_time() >= deadline) {
++	uint64_t dl = deadline_ms(1000);
++	uint32_t st;
++	while (!((st = r32(DW_RINTSTS)) & (INT_CMD_DONE | INT_CMD_ERR))) {
++		if (timed_out(dl)) {
++			a30s_mmc_diag[1] = 0xC0DE1000 | idx;
 +			return ETIMEDOUT;
 +		}
 +	}
-+	if (response != NULL) {
-+		*response = emmc_rd(0x030);
-+	}
-+	return 0;
-+}
-+
-+static int
-+emmc_data_command(uint32_t index, uint32_t argument, bool write,
-+    uint32_t blocks, void *buffer)
-+{
-+	uint32_t bytes = blocks * EMMC_BLOCK_SIZE;
-+	uint32_t command, status, done = 0;
-+	uint8_t *p = buffer;
-+	uint64_t deadline = emmc_deadline(EMMC_TIMEOUT_NS);
-+	int error;
-+
-+	if (blocks == 0 || blocks > EMMC_MAX_BLOCKS) {
-+		return EINVAL;
-+	}
-+	emmc_wr(REG_BLKSIZ, EMMC_BLOCK_SIZE);
-+	emmc_wr(REG_BYTCNT, bytes);
-+	emmc_wr(REG_RINTSTS, 0xffffffffu);
-+	command = CMD_START | CMD_WAIT_PRVDATA | CMD_DATA_EXPECT | RSP_R1 | index;
-+	if (write) {
-+		command |= CMD_WRITE;
-+	}
-+	emmc_wr(0x028, argument);
-+	emmc_wr(REG_CMD, command);
-+	if ((error = emmc_wait_clear(REG_CMD, CMD_START, deadline)) != 0) {
-+		return error;
-+	}
-+
-+	while (done < bytes) {
-+		status = emmc_rd(REG_RINTSTS);
-+		if (status & INT_ERRORS) {
-+			return EIO;
-+		}
-+		status = emmc_rd(REG_STATUS);
-+		if (write) {
-+			if (!(status & STATUS_FIFO_FULL)) {
-+				uint32_t value = 0;
-+				uint32_t n = MIN(bytes - done, (uint32_t)sizeof(value));
-+				memcpy(&value, p + done, n);
-+				emmc_wr(EMMC_FIFO_OFFSET, value);
-+				done += n;
-+			}
-+		} else if (!(status & STATUS_FIFO_EMPTY)) {
-+			uint32_t words = STATUS_FIFO_COUNT(status);
-+			if (words == 0) {
-+				words = 1;
-+			}
-+			while (words-- && done < bytes) {
-+				uint32_t value = emmc_rd(EMMC_FIFO_OFFSET);
-+				uint32_t n = MIN(bytes - done, (uint32_t)sizeof(value));
-+				memcpy(p + done, &value, n);
-+				done += n;
-+			}
-+		}
-+		if (mach_absolute_time() >= deadline) {
-+			return ETIMEDOUT;
-+		}
-+	}
-+
-+	for (;;) {
-+		status = emmc_rd(REG_RINTSTS);
-+		if (status & INT_ERRORS) {
-+			return EIO;
-+		}
-+		if (status & INT_DATA_OVER) {
-+			break;
-+		}
-+		if (mach_absolute_time() >= deadline) {
-+			return ETIMEDOUT;
-+		}
-+	}
-+	emmc_wr(REG_RINTSTS, INT_DATA_OVER | INT_CMD_DONE);
-+	if (blocks > 1) {
-+		error = emmc_cmd(12, 0, CMD_STOP_ABORT | RSP_R1B, NULL);
-+		if (error != 0) {
-+			return error;
-+		}
-+	}
-+	return emmc_wait_not_busy(deadline);
-+}
-+
-+static int
-+emmc_transfer(uint64_t lba, uint32_t blocks, void *buffer, bool write)
-+{
-+	uint32_t argument;
-+	int error;
-+
-+	if (blocks == 0 || blocks > EMMC_MAX_BLOCKS ||
-+	    lba >= se.card_sectors || blocks > se.card_sectors - lba ||
-+	    lba > UINT32_MAX) {
-+		return EINVAL;
-+	}
-+	if (write && (!se.writable || lba < se.first_sector ||
-+	    lba - se.first_sector >= se.partition_sectors ||
-+	    blocks > se.partition_sectors - (lba - se.first_sector))) {
-+		return EPERM;
-+	}
-+	argument = (uint32_t)lba;
-+	error = emmc_data_command(blocks > 1 ? (write ? 25 : 18) :
-+	    (write ? 24 : 17), argument, write, blocks, buffer);
-+	if (error == 0 && write) {
-+		uint64_t deadline = emmc_deadline(EMMC_READY_NS);
-+		uint32_t response = 0;
-+		do {
-+			error = emmc_cmd(13, 1u << 16, RSP_R1, &response);
-+			if (error != 0) {
-+				return error;
-+			}
-+			if (response & R1_ERROR_MASK) {
-+				return EIO;
-+			}
-+			if ((response & (1u << 8)) &&
-+			    (((response >> 9) & 0xfu) == 4u)) {
-+				break;
-+			}
-+			if (mach_absolute_time() >= deadline) {
-+				return ETIMEDOUT;
-+			}
-+		} while (true);
-+	}
-+	return error;
-+}
-+
-+static int
-+emmc_switch(uint8_t index, uint8_t value)
-+{
-+	uint32_t response = 0;
-+	int error = emmc_cmd(6, (3u << 24) | ((uint32_t)index << 16) |
-+	    ((uint32_t)value << 8), RSP_R1B, &response);
-+	if (error != 0) {
-+		return error;
-+	}
-+	if (response & (R1_ERROR_MASK | R1_SWITCH_ERROR)) {
++	if (st & INT_CMD_ERR) {
++		a30s_mmc_diag[2] = st;
++		a30s_mmc_diag[3] = idx;
 +		return EIO;
 +	}
-+	return emmc_wait_not_busy(emmc_deadline(EMMC_TIMEOUT_NS));
++	if (resp) {
++		*resp = r32(DW_RESP0);
++	}
++	return 0;
 +}
 +
-+static int
-+emmc_wait_ready(void)
-+{
-+	uint64_t deadline = emmc_deadline(EMMC_READY_NS);
-+	uint32_t response = 0;
-+	int error;
++#define R1      (CMD_RESP_EXP | CMD_RESP_CRC)
 +
-+	do {
-+		error = emmc_cmd(13, 1u << 16, RSP_R1, &response);
-+		if (error != 0) {
-+			return error;
-+		}
-+		if (response & R1_ERROR_MASK) {
-+			return EIO;
-+		}
-+		if ((response & (1u << 8)) &&
-+		    (((response >> 9) & 0xfu) == 4u)) {
++static int
++dw_card_ready(void)
++{
++	/* CMD13 SEND_STATUS until READY_FOR_DATA in TRAN state */
++	uint64_t dl = deadline_ms(2000);
++	for (;;) {
++		uint32_t st = 0;
++		int e = dw_cmd(13, dw_rca << 16, R1 | CMD_PRV_DAT_WAIT, &st);
++		if (!e && (st & (1u << 8)) && ((st >> 9) & 0xf) == 4) {
 +			return 0;
 +		}
-+	} while (mach_absolute_time() < deadline);
-+	return ETIMEDOUT;
-+}
-+
-+static int
-+emmc_flush_cache(void)
-+{
-+	if (se.ext_csd[33] & 1u) {
-+		return emmc_switch(32, 1);
-+	}
-+	return emmc_wait_ready();
-+}
-+
-+static int
-+emmc_initialize_card(void)
-+{
-+	uint32_t ocr = 0;
-+	uint8_t ext_csd[EMMC_BLOCK_SIZE];
-+	uint64_t deadline;
-+	uint32_t sector_count;
-+	int error;
-+
-+	/* Keep initial negotiation at <=400 kHz, independent of parent rate. */
-+	if ((error = emmc_set_clock_divider(0xff)) != 0) {
-+		return error;
-+	}
-+	/* A30s SDR timing is CLKSEL 0x03040000; boot handed off 0x03040002. */
-+	emmc_wr(REG_CLKSEL, emmc_rd(REG_CLKSEL) & ~7u);
-+	emmc_wr(REG_UHS, emmc_rd(REG_UHS) & ~1u);
-+	emmc_wr(REG_CTYPE, 0);
-+	if ((error = emmc_cmd(0, 0, CMD_INIT, NULL)) != 0) {
-+		return error;
-+	}
-+	deadline = emmc_deadline(EMMC_READY_NS);
-+	do {
-+		error = emmc_cmd(1, 0x40ff8000u, CMD_RESP_EXPECT, &ocr);
-+		if (error != 0) {
-+			return error;
-+		}
-+		if (ocr & (1u << 31)) {
-+			break;
-+		}
-+	} while (mach_absolute_time() < deadline);
-+	if (!(ocr & (1u << 31)) || !(ocr & (1u << 30))) {
-+		return ENXIO;
-+	}
-+	if ((error = emmc_cmd(2, 0, RSP_R2, NULL)) != 0) {
-+		return error;
-+	}
-+	{
-+		uint32_t response = 0;
-+		if ((error = emmc_cmd(3, 1u << 16, RSP_R1, &response)) != 0 ||
-+		    (response & R1_ERROR_MASK)) {
-+			return error ? error : EIO;
-+		}
-+		if ((error = emmc_cmd(7, 1u << 16, RSP_R1B, &response)) != 0 ||
-+		    (response & R1_ERROR_MASK)) {
-+			return error ? error : EIO;
++		if (timed_out(dl)) {
++			a30s_mmc_diag[4] = st;
++			return e ? e : ETIMEDOUT;
 +		}
 +	}
-+	if ((error = emmc_wait_not_busy(emmc_deadline(EMMC_TIMEOUT_NS))) != 0) {
-+		return error;
-+	}
-+	emmc_wr(REG_BLKSIZ, EMMC_BLOCK_SIZE);
-+	emmc_wr(REG_BYTCNT, EMMC_BLOCK_SIZE);
-+	{
-+		uint32_t response = 0;
-+		if ((error = emmc_cmd(8, 0,
-+		    RSP_R1 | CMD_WAIT_PRVDATA | CMD_DATA_EXPECT,
-+		    &response)) != 0 || (response & R1_ERROR_MASK)) {
-+			return error ? error : EIO;
-+		}
-+	}
-+	/* CMD8 SEND_EXT_CSD uses the host's data path. */
-+	{
-+		uint32_t done = 0;
-+		uint64_t data_deadline = emmc_deadline(EMMC_TIMEOUT_NS);
-+		while (done < sizeof(ext_csd)) {
-+			uint32_t status = emmc_rd(REG_STATUS);
-+			if (!(status & STATUS_FIFO_EMPTY)) {
-+				uint32_t value = emmc_rd(EMMC_FIFO_OFFSET);
-+				uint32_t n = MIN(sizeof(ext_csd) - done, sizeof(value));
-+				memcpy(ext_csd + done, &value, n);
-+				done += n;
-+			} else if (mach_absolute_time() >= data_deadline) {
-+				return ETIMEDOUT;
-+			}
-+		}
-+		while (!(emmc_rd(REG_RINTSTS) & INT_DATA_OVER)) {
-+			if (emmc_rd(REG_RINTSTS) & INT_ERRORS) {
-+				return EIO;
-+			}
-+			if (mach_absolute_time() >= data_deadline) {
-+				return ETIMEDOUT;
-+			}
-+		}
-+		emmc_wr(REG_RINTSTS, INT_DATA_OVER | INT_CMD_DONE);
-+	}
-+	if ((error = emmc_wait_not_busy(emmc_deadline(EMMC_TIMEOUT_NS))) != 0) {
-+		return error;
-+	}
-+	memcpy(se.ext_csd, ext_csd, sizeof(ext_csd));
-+	memcpy(&sector_count, ext_csd + 212, sizeof(sector_count));
-+	se.card_sectors = sector_count;
-+	if (se.card_sectors == 0) {
-+		return ENXIO;
-+	}
-+	if ((ext_csd[179] & 7u) != 0) {
-+		printf("SWEET eMMC: refusing non-user hardware partition %u\n",
-+		    ext_csd[179] & 7u);
-+		return ENXIO;
-+	}
-+	if (ext_csd[183] != 2) {
-+		if ((error = emmc_switch(183, 2)) != 0) {
-+			return error;
-+		}
-+	}
-+	emmc_wr(REG_CTYPE, 1u << 16);
-+	/* 799.5 MHz / (3 + 1) / (2 * 4) = 24.984 MHz, legacy-safe. */
-+	return emmc_set_clock_divider(4);
-+}
-+
-+static int
-+emmc_find_partition(const char *want)
-+{
-+	uint64_t entry_lba;
-+	uint64_t first_usable, last_usable;
-+	uint32_t count, size, header_size, header_crc, entries_crc;
-+	uint64_t current_lba;
-+	int error;
-+
-+	if ((error = emmc_transfer(1, 1, emmc_gpt_sector, false)) != 0) {
-+		return error;
-+	}
-+	if (memcmp(emmc_gpt_sector, "EFI PART", 8) != 0) {
-+		printf("SWEET eMMC: user area has no GPT\n");
-+		return ENXIO;
-+	}
-+	memcpy(&header_size, emmc_gpt_sector + 12, sizeof(header_size));
-+	memcpy(&header_crc, emmc_gpt_sector + 16, sizeof(header_crc));
-+	memcpy(&current_lba, emmc_gpt_sector + 24, sizeof(current_lba));
-+	memcpy(&entry_lba, emmc_gpt_sector + 72, sizeof(entry_lba));
-+	memcpy(&count, emmc_gpt_sector + 80, sizeof(count));
-+	memcpy(&size, emmc_gpt_sector + 84, sizeof(size));
-+	memcpy(&entries_crc, emmc_gpt_sector + 88, sizeof(entries_crc));
-+	memcpy(&first_usable, emmc_gpt_sector + 40, sizeof(first_usable));
-+	memcpy(&last_usable, emmc_gpt_sector + 48, sizeof(last_usable));
-+	if (header_size < 92 || header_size > EMMC_BLOCK_SIZE ||
-+	    current_lba != 1) {
-+		return ENXIO;
-+	}
-+	{
-+		uint8_t header[EMMC_BLOCK_SIZE];
-+		memcpy(header, emmc_gpt_sector, header_size);
-+		memset(header + 16, 0, sizeof(header_crc));
-+		if (header_crc != emmc_crc32(header, header_size)) {
-+			return ENXIO;
-+		}
-+	}
-+	if (size != 128 || count == 0 ||
-+	    count > sizeof(emmc_gpt_entries) / size ||
-+	    entry_lba >= se.card_sectors || first_usable > last_usable ||
-+	    last_usable >= se.card_sectors) {
-+		return ENXIO;
-+	}
-+	uint32_t bytes = count * size;
-+	uint32_t blocks = (bytes + EMMC_BLOCK_SIZE - 1) / EMMC_BLOCK_SIZE;
-+	if (blocks > EMMC_MAX_BLOCKS || blocks > se.card_sectors - entry_lba) {
-+		return ENXIO;
-+	}
-+	if ((error = emmc_transfer(entry_lba, blocks, emmc_gpt_entries, false)) != 0) {
-+		return error;
-+	}
-+	if (entries_crc != emmc_crc32(emmc_gpt_entries, bytes)) {
-+		return ENXIO;
-+	}
-+	for (uint32_t i = 0; i < count; i++) {
-+		const uint8_t *entry = emmc_gpt_entries + i * size;
-+		char name[37];
-+		unsigned c;
-+		for (c = 0; c < 36; c++) {
-+			uint16_t ch = (uint16_t)entry[56 + 2 * c] |
-+			    ((uint16_t)entry[57 + 2 * c] << 8);
-+			if (ch == 0 || ch > 0x7f) {
-+				break;
-+			}
-+			name[c] = (char)ch;
-+		}
-+		name[c] = '\0';
-+		if (strcmp(name, want) != 0) {
-+			continue;
-+		}
-+		uint64_t first, last;
-+		memcpy(&first, entry + 32, sizeof(first));
-+		memcpy(&last, entry + 40, sizeof(last));
-+		if (last < first || first < first_usable || last > last_usable) {
-+			return ENXIO;
-+		}
-+		se.first_sector = first;
-+		se.partition_sectors = last - first + 1;
-+		return 0;
-+	}
-+	printf("SWEET eMMC: no GPT partition named \"%s\"\n", want);
-+	return ENOENT;
-+}
-+
-+static int
-+sweet_emmc_open(__unused dev_t dev, int flags, __unused int devtype,
-+    __unused struct proc *p)
-+{
-+	if (!se.ready) {
-+		return ENXIO;
-+	}
-+	return ((flags & FWRITE) && !se.writable) ? EROFS : 0;
-+}
-+
-+static int
-+sweet_emmc_close(__unused dev_t dev, __unused int flags,
-+    __unused int devtype, __unused struct proc *p)
-+{
-+	return 0;
 +}
 +
 +static void
-+sweet_emmc_strategy(buf_t bp)
++dw_fifo_reset(void)
 +{
-+	uint64_t offset = (uint64_t)buf_blkno(bp) * se.secsize;
-+	uint32_t count = buf_count(bp), done = 0;
-+	uint64_t partition_bytes = se.partition_sectors * EMMC_BLOCK_SIZE;
-+	caddr_t address = NULL;
-+	bool read = (buf_flags(bp) & B_READ) != 0;
-+	int error = 0;
++	w32(DW_CTRL, r32(DW_CTRL) | CTRL_FIFO_RESET);
++	uint64_t dl = deadline_ms(100);
++	while ((r32(DW_CTRL) & CTRL_FIFO_RESET) && !timed_out(dl)) {
++	}
++}
 +
-+	buf_setresid(bp, count);
-+	if (!read && !se.writable) {
-+		error = EROFS;
-+		goto finish;
++/* FIFO_COUNT and the data port use the FIFO width (32 or 64 bit). */
++static void
++dw_fifo_read(volatile uint32_t *buf, uint32_t *done, uint32_t words)
++{
++	uint32_t n = STATUS_FIFO_COUNT(r32(DW_STATUS));
++	if (dw_fifo64) {
++		volatile uint64_t *b64 = (volatile uint64_t *)buf;
++		while (n-- && *done < words) {
++			b64[*done / 2] = *(volatile uint64_t *)(a30s_regs + dw_data);
++			*done += 2;
++		}
++		return;
 +	}
-+	if (offset > partition_bytes || count > partition_bytes - offset) {
-+		error = EINVAL;
-+		goto finish;
++	while (n-- && *done < words) {
++		buf[(*done)++] = *(volatile uint32_t *)(a30s_regs + dw_data);
 +	}
-+	if (count == 0) {
-+		goto finish;
++}
++
++static void
++dw_fifo_write(volatile uint32_t *buf, uint32_t *done, uint32_t words)
++{
++	uint32_t fill = STATUS_FIFO_COUNT(r32(DW_STATUS));
++	uint32_t room = fill < dw_fifo_words ? dw_fifo_words - fill : 0;
++	if (dw_fifo64) {
++		volatile uint64_t *b64 = (volatile uint64_t *)buf;
++		while (room-- && *done < words) {
++			*(volatile uint64_t *)(a30s_regs + dw_data) = b64[*done / 2];
++			*done += 2;
++		}
++		return;
 +	}
-+	if (buf_map(bp, &address)) {
-+		error = EIO;
-+		goto finish;
++	while (room-- && *done < words) {
++		*(volatile uint32_t *)(a30s_regs + dw_data) = buf[(*done)++];
 +	}
-+	lck_mtx_lock(&sweet_emmc_lock);
-+	while (done < count) {
-+		uint64_t position = offset + done;
-+		uint64_t lba = se.first_sector + position / EMMC_BLOCK_SIZE;
-+		uint32_t skip = (uint32_t)(position % EMMC_BLOCK_SIZE);
-+		uint32_t bytes = MIN(count - done, EMMC_MAX_XFER - skip);
-+		uint32_t blocks = (skip + bytes + EMMC_BLOCK_SIZE - 1) /
-+		    EMMC_BLOCK_SIZE;
-+		if (read) {
-+			error = emmc_transfer(lba, blocks, emmc_bounce, false);
-+			if (!error) {
-+				memcpy(address + done, emmc_bounce + skip, bytes);
++}
++
++/* sectors of 512 bytes at sector address 'sect', to/from the bounce buffer */
++static int
++dw_xfer(uint64_t sect, uint32_t nsect, bool write)
++{
++	if (sect > UINT32_MAX || nsect == 0) {
++		return EINVAL;
++	}
++	int e = dw_card_ready();
++	if (e) {
++		return e;
++	}
++	dw_fifo_reset();
++	uint32_t bytes = nsect * SECT;
++	w32(DW_BLKSIZ, SECT);
++	w32(DW_BYTCNT, bytes);
++	uint32_t idx = write ? (nsect > 1 ? 25 : 24) : (nsect > 1 ? 18 : 17);
++	uint32_t flags = R1 | CMD_DAT_EXP | CMD_PRV_DAT_WAIT |
++	    (write ? CMD_DAT_WR : 0) | (nsect > 1 ? CMD_SEND_STOP : 0);
++	if ((e = dw_cmd(idx, (uint32_t)sect, flags, NULL))) {
++		goto fail;
++	}
++	volatile uint32_t *buf = (volatile uint32_t *)a30s_bounce;
++	uint32_t words = bytes / 4, done = 0;
++	uint64_t dl = deadline_ms(5000);
++	for (;;) {
++		uint32_t is = r32(DW_RINTSTS);
++		if (is & INT_DATA_ERR) {
++			a30s_mmc_diag[5] = is;
++			e = EIO;
++			goto fail;
++		}
++		if (!write) {
++			dw_fifo_read(buf, &done, words);
++			if (is & INT_RXDR) {
++				w32(DW_RINTSTS, INT_RXDR);
 +			}
-+		} else {
-+			if (skip || (bytes % EMMC_BLOCK_SIZE)) {
-+				error = emmc_transfer(lba, blocks, emmc_bounce, false);
-+			}
-+			if (!error) {
-+				memcpy(emmc_bounce + skip, address + done, bytes);
-+				error = emmc_transfer(lba, blocks, emmc_bounce, true);
++		} else if (done < words) {
++			dw_fifo_write(buf, &done, words);
++			if (is & INT_TXDR) {
++				w32(DW_RINTSTS, INT_TXDR);
 +			}
 +		}
-+		if (error) {
++		if ((is & INT_DTO) && (write || done >= words)) {
 +			break;
 +		}
-+		done += bytes;
-+		buf_setresid(bp, count - done);
-+	}
-+	lck_mtx_unlock(&sweet_emmc_lock);
-+	buf_unmap(bp);
-+finish:
-+	if (error) {
-+		buf_seterror(bp, error);
-+	}
-+	buf_biodone(bp);
-+}
-+
-+static int
-+sweet_emmc_ioctl(__unused dev_t dev, u_long command, caddr_t data,
-+    __unused int flag, __unused struct proc *p, int is_char)
-+{
-+	uint32_t *value = (uint32_t *)data;
-+	uint64_t *wide = (uint64_t *)data;
-+	switch (command) {
-+	case DKIOCGETBLOCKSIZE:
-+		*value = se.secsize;
-+		return 0;
-+	case DKIOCSETBLOCKSIZE:
-+		if (is_char) {
-+			return ENODEV;
++		if (timed_out(dl)) {
++			a30s_mmc_diag[6] = is;
++			a30s_mmc_diag[7] = done;
++			e = ETIMEDOUT;
++			goto fail;
 +		}
-+		if (*value < DEV_BSIZE || *value > EMMC_BLOCK_SIZE ||
-+		    (*value & (*value - 1))) {
-+			return EINVAL;
-+		}
-+		se.secsize = *value;
-+		return 0;
-+	case DKIOCGETPHYSICALBLOCKSIZE:
-+		*value = EMMC_BLOCK_SIZE;
-+		return 0;
-+	case DKIOCGETBLOCKCOUNT:
-+		*wide = se.partition_sectors * EMMC_BLOCK_SIZE / se.secsize;
-+		return 0;
-+	case DKIOCISWRITABLE:
-+		*value = se.writable;
-+		return 0;
-+	case DKIOCSYNCHRONIZE:
-+	case DKIOCSYNCHRONIZECACHE:
-+		if (!se.writable) {
-+			return 0;
-+		}
-+		lck_mtx_lock(&sweet_emmc_lock);
-+		{
-+			int error = emmc_flush_cache();
-+			lck_mtx_unlock(&sweet_emmc_lock);
-+			return error;
-+		}
-+	case DKIOCGETMAXBLOCKCOUNTREAD:
-+		*wide = EMMC_MAX_XFER / se.secsize;
-+		return 0;
-+	case DKIOCGETMAXBLOCKCOUNTWRITE:
-+		*wide = se.writable ? EMMC_MAX_XFER / se.secsize : 0;
-+		return 0;
-+	case DKIOCGETMAXSEGMENTCOUNTREAD:
-+	case DKIOCGETMAXSEGMENTCOUNTWRITE:
-+		*wide = 1;
-+		return 0;
-+	default:
-+		return ENOTTY;
 +	}
-+}
-+
-+static int
-+sweet_emmc_bioctl(dev_t dev, u_long command, caddr_t data, int flag,
-+    struct proc *p)
- {
--	return *(volatile uint32_t *)(base + offset);
-+	return sweet_emmc_ioctl(dev, command, data, flag, p, 0);
- }
- 
-+static int
-+sweet_emmc_cioctl(dev_t dev, u_long command, caddr_t data, int flag,
-+    struct proc *p)
-+{
-+	return sweet_emmc_ioctl(dev, command, data, flag, p, 1);
-+}
-+
-+static int
-+sweet_emmc_psize(__unused dev_t dev)
-+{
-+	return se.ready ? (int)MIN(se.partition_sectors * EMMC_BLOCK_SIZE /
-+	    se.secsize, INT_MAX) : -1;
-+}
-+
-+static int
-+sweet_emmc_read(dev_t dev, struct uio *uio, __unused int ioflag)
-+{
-+	return physio(sweet_emmc_strategy, NULL, dev, B_READ, minphys, uio,
-+	    (int)se.secsize);
-+}
-+
-+static int
-+sweet_emmc_write(dev_t dev, struct uio *uio, __unused int ioflag)
-+{
-+	if (!se.writable) {
-+		return EROFS;
++	if (!write) {
++		/* drain anything left after DTO */
++		dw_fifo_read(buf, &done, words);
++		if (done < words) {
++			a30s_mmc_diag[7] = 0xD0000000 | done;
++			e = EIO;
++			goto fail;
++		}
 +	}
-+	return physio(sweet_emmc_strategy, NULL, dev, B_WRITE, minphys, uio,
-+	    (int)se.secsize);
++	if (nsect > 1) {
++		/* auto stop (CMD12) completes with ACD */
++		uint64_t d2 = deadline_ms(1000);
++		while (!(r32(DW_RINTSTS) & INT_ACD) && !timed_out(d2)) {
++		}
++	}
++	w32(DW_RINTSTS, 0xffffffff);
++	return dw_wait_not_busy(2000);
++fail:
++	/* stop any open-ended transfer and get the card back to TRAN */
++	(void)dw_cmd(12, 0, R1 | (1u << 14) /* stop_abort_cmd */, NULL);
++	dw_fifo_reset();
++	w32(DW_RINTSTS, 0xffffffff);
++	return e;
 +}
 +
-+static const struct bdevsw sweet_emmc_bdevsw = {
-+	.d_open     = sweet_emmc_open,
-+	.d_close    = sweet_emmc_close,
-+	.d_strategy = sweet_emmc_strategy,
-+	.d_ioctl    = sweet_emmc_bioctl,
-+	.d_dump     = eno_dump,
-+	.d_psize    = sweet_emmc_psize,
-+	.d_type     = D_DISK,
-+};
++static uint32_t dw_boot[12];            /* controller state left by S-Boot */
 +
-+static const struct cdevsw sweet_emmc_cdevsw = {
-+	.d_open       = sweet_emmc_open,
-+	.d_close      = sweet_emmc_close,
-+	.d_read       = sweet_emmc_read,
-+	.d_write      = sweet_emmc_write,
-+	.d_ioctl      = sweet_emmc_cioctl,
-+	.d_stop       = eno_stop,
-+	.d_reset      = eno_reset,
-+	.d_ttys       = NULL,
-+	.d_select     = eno_select,
-+	.d_mmap       = eno_mmap,
-+	.d_strategy   = eno_strat,
-+	.d_reserved_1 = eno_getc,
-+	.d_reserved_2 = eno_putc,
-+	.d_type       = D_DISK,
-+};
++static void __dead2
++a30s_mmc_fail(const char *stage, int e)
++{
++	panic("A30s MMC %s err %d rca %u | boot ctrl %x clkena %x clkdiv %x ctype %x status %x "
++	    "rint %x cmd %x arg %x resp0 %x uhs %x clksel %x verid %x | now status %x rint %x cmd %x | "
++	    "hcon %x | diag %x %x %x %x %x %x %x %x", stage, e, dw_rca,
++	    dw_boot[0], dw_boot[1], dw_boot[2], dw_boot[3], dw_boot[4], dw_boot[5], dw_boot[6],
++	    dw_boot[7], dw_boot[8], dw_boot[9], dw_boot[10], dw_boot[11],
++	    r32(DW_STATUS), r32(DW_RINTSTS), r32(DW_CMD), r32(0x070),
++	    a30s_mmc_diag[0], a30s_mmc_diag[1], a30s_mmc_diag[2], a30s_mmc_diag[3],
++	    a30s_mmc_diag[4], a30s_mmc_diag[5], a30s_mmc_diag[6], a30s_mmc_diag[7]);
++}
 +
 +static int
-+emmc_map_controller(void)
++dw_probe(void)
++{
++	static const uint16_t snap[12] = { 0x000, 0x010, 0x008, 0x018, 0x048, 0x044, 0x02c, 0x028,
++		                           0x030, 0x074, 0x0a8, 0x06c };
++	for (int i = 0; i < 12; i++) {
++		dw_boot[i] = r32(snap[i]);
++	}
++	uint32_t ver = r32(DW_VERID) & 0xffff;
++	dw_data = ver < 0x240a ? 0x100 : 0x200;
++	uint32_t fifoth = r32(DW_FIFOTH);
++	dw_fifo_words = ((fifoth >> 16) & 0xfff) + 1;           /* RX_WMark + 1 = depth/2 */
++	dw_fifo_words = dw_fifo_words * 2;                      /* FIFO entries (32 or 64 bit) */
++	if (dw_fifo_words < 16 || dw_fifo_words > 4096) {
++		dw_fifo_words = 64;                             /* dts fifo-depth = <0x40> */
++	}
++	dw_hold = true;
++	dw_fifo64 = ((r32(0x070) >> 7) & 7) == 2;              /* HCON: 0 16-bit, 1 32-bit, 2 64-bit */
++	printf("A30s MMC: dw_mmc verid 0x%x ctrl 0x%x clkena 0x%x clksel 0x%x ctype 0x%x status 0x%x fifo %u words\n",
++	    r32(DW_VERID), r32(DW_CTRL), r32(DW_CLKENA), r32(DW_CLKSEL), r32(DW_CTYPE), r32(DW_STATUS),
++	    dw_fifo_words);
++	if (!r32(DW_CLKENA)) {
++		a30s_mmc_fail("clock off", ENXIO);
++	}
++	/* polled PIO: no interrupts, no internal DMA */
++	w32(DW_INTMASK, 0);
++	w32(DW_IDINTEN, 0);
++	w32(DW_CTRL, (r32(DW_CTRL) & ~(CTRL_INT_ENABLE | CTRL_DMA_ENABLE | CTRL_USE_IDMAC)));
++	w32(DW_BMOD, r32(DW_BMOD) & ~(1u << 7));                /* IDMAC off */
++	w32(DW_CTRL, r32(DW_CTRL) | CTRL_DMA_RESET | CTRL_FIFO_RESET);
++	uint64_t dl = deadline_ms(100);
++	while ((r32(DW_CTRL) & (CTRL_DMA_RESET | CTRL_FIFO_RESET)) && !timed_out(dl)) {
++	}
++	w32(DW_TMOUT, 0xffffffff);
++	w32(DW_RINTSTS, 0xffffffff);
++	/* eMMC RCA: S-Boot (like Linux) assigns 1; check, else try 2 */
++	if (dw_card_ready() != 0) {
++		dw_rca = 2;
++		if (dw_card_ready() != 0) {
++			a30s_mmc_fail("CMD13 not tran", EIO);
++		}
++	}
++	printf("A30s MMC: card RCA %u ready\n", dw_rca);
++	return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* Interface used by sweet_ufs.c                                       */
++
++int a30s_blk_probe(vm_offset_t bounce, uint64_t bounce_pa, uint32_t bounce_size);
++int a30s_blk_read(uint64_t blk4k, uint32_t count);
++int a30s_blk_write(uint64_t blk4k, uint32_t count);
++
++int
++a30s_blk_probe(vm_offset_t bounce, uint64_t bounce_pa, uint32_t bounce_size)
 +{
 +	DTEntry node;
-+	uintptr_t const *reg = NULL;
++	uint64_t const *reg = NULL;
 +	unsigned int size = 0;
 +
-+	if (se.regs != 0) {
-+		return 0;
-+	}
++	a30s_bounce = bounce;
++	a30s_bounce_pa = bounce_pa;
++	a30s_bounce_size = bounce_size;
 +	if (SecureDTLookupEntry(NULL, "/arm-io/dwmmc0", &node) != kSuccess ||
-+	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
-+	    size < 2 * sizeof(uintptr_t) || reg[1] < EMMC_REG_SIZE ||
-+	    reg[0] > UINT32_MAX - EMMC_SOC_BASE) {
-+		printf("SWEET eMMC: missing or invalid /arm-io/dwmmc0 reg\n");
++	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess || size < 16) {
++		printf("A30s MMC: missing or invalid /arm-io/dwmmc0 reg\n");
++		return ENOENT;
++	}
++	uint64_t pa = (uint64_t)pe_arm_get_soc_base_phys() + reg[0];
++	a30s_regs = ml_io_map((vm_offset_t)pa, (vm_size_t)reg[1]);
++	if (!a30s_regs) {
++		printf("A30s MMC: MMIO map failed for 0x%llx\n", pa);
 +		return ENXIO;
 +	}
-+	se.regs = ml_io_map((vm_offset_t)(EMMC_SOC_BASE + reg[0]),
-+	    (vm_size_t)reg[1]);
-+	return se.regs == 0 ? ENXIO : 0;
++	printf("A30s MMC: dwmmc0 at 0x%llx size 0x%llx bounce pa 0x%llx\n",
++	    (unsigned long long)pa, (unsigned long long)reg[1],
++	    (unsigned long long)a30s_bounce_pa);
++	if (dw_probe() == 0) {
++		a30s_blk_kind = 1;
++		return 0;
++	}
++	return EIO;
 +}
 +
 +static int
-+sweet_emmc_init(void)
++a30s_blk_xfer(uint64_t blk4k, uint32_t count, bool write)
 +{
-+	char partition[64] = "userdata";
-+	uint32_t rw = 0;
-+	int error = emmc_map_controller();
-+
-+	if (error != 0) {
-+		return error;
++	if (blk4k > UINT32_MAX / SECT_PER_BLK || (uint64_t)count * BLK4K > a30s_bounce_size) {
++		return EINVAL;
 +	}
-+	PE_parse_boot_argn("emmcroot", partition, sizeof(partition));
-+	PE_parse_boot_argn("emmcw", &rw, sizeof(rw));
-+	if (emmc_rd(REG_VERID) != 0x5342270au ||
-+	    emmc_rd(REG_HCON) != 0x08e42541u ||
-+	    ((emmc_rd(REG_CLKSEL) >> 24) & 7u) != 3u ||
-+	    !(emmc_rd(REG_PWREN) & 1u) || !(emmc_rd(REG_CLKENA) & 1u)) {
-+		printf("SWEET eMMC: unexpected controller handoff (ver=%08x hcon=%08x clksel=%08x)\n",
-+		    emmc_rd(REG_VERID), emmc_rd(REG_HCON), emmc_rd(REG_CLKSEL));
-+		return ENXIO;
++	uint64_t sect = blk4k * SECT_PER_BLK;
++	uint32_t nsect = count * SECT_PER_BLK;
++	int e;
++	if (a30s_blk_kind == 1) {
++		/* dw_mmc PIO: at most 128 KiB per command keeps BYTCNT and timeouts sane */
++		for (uint32_t done = 0; done < nsect;) {
++			uint32_t n = MIN(nsect - done, 256u);
++			vm_offset_t save = a30s_bounce;
++			a30s_bounce += (vm_offset_t)done * SECT;
++			e = dw_xfer(sect + done, n, write);
++			a30s_bounce = save;
++			if (e) {
++				a30s_mmc_fail(write ? "write" : "read", e);
++				printf("A30s MMC: %s of %u sectors at 0x%llx failed %d (diag %x %x %x %x %x %x %x %x)\n",
++				    write ? "write" : "read", n, sect + done, e,
++				    a30s_mmc_diag[0], a30s_mmc_diag[1], a30s_mmc_diag[2], a30s_mmc_diag[3],
++				    a30s_mmc_diag[4], a30s_mmc_diag[5], a30s_mmc_diag[6], a30s_mmc_diag[7]);
++				return e;
++			}
++			done += n;
++		}
++		return 0;
 +	}
-+	if (emmc_rd(REG_CTRL) & (CTRL_DMA_ENABLE | CTRL_USE_IDMAC)) {
-+		printf("SWEET eMMC: refusing host with DMA active (ctrl=%08x)\n",
-+		    emmc_rd(REG_CTRL));
-+		return ENXIO;
-+	}
-+	emmc_wr(REG_INTMASK, 0);
-+	emmc_wr(REG_CTRL, emmc_rd(REG_CTRL) & ~CTRL_INT_ENABLE);
-+	se.secsize = DEV_BSIZE;
-+
-+	lck_mtx_lock(&sweet_emmc_lock);
-+	error = emmc_initialize_card();
-+	if (!error) {
-+		error = emmc_find_partition(partition);
-+	}
-+	lck_mtx_unlock(&sweet_emmc_lock);
-+	if (error) {
-+		printf("SWEET eMMC: initialization failed: %d\n", error);
-+		return error;
-+	}
-+	se.bmajor = bdevsw_add(-1, &sweet_emmc_bdevsw);
-+	if (se.bmajor < 0) {
-+		return ENXIO;
-+	}
-+	se.cmajor = cdevsw_add_with_bdev(-1, &sweet_emmc_cdevsw, se.bmajor);
-+	if (se.cmajor < 0) {
-+		return ENXIO;
-+	}
-+	se.bdev = makedev(se.bmajor, 0);
-+	devfs_make_node(se.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640,
-+	    "emmcroot0");
-+	devfs_make_node(makedev(se.cmajor, 0), DEVFS_CHAR, UID_ROOT,
-+	    GID_OPERATOR, 0640, "remmcroot0");
-+	/* Enable writes only after the selected partition has been bounded. */
-+	se.writable = (rw == 1);
-+	se.ready = true;
-+	printf("SWEET eMMC: \"%s\": LBA 0x%llx, %llu MiB, %s, 8-bit PIO\n",
-+	    partition, se.first_sector,
-+	    se.partition_sectors * EMMC_BLOCK_SIZE >> 20,
-+	    se.writable ? "read-write" : "read-only");
-+	return 0;
++	return ENXIO;
 +}
 +
 +int
-+sweet_emmc_rootdev(dev_t *dev)
++a30s_blk_read(uint64_t blk4k, uint32_t count)
 +{
-+	if (!se.ready) {
-+		int error = sweet_emmc_init();
-+		if (error != 0) {
-+			return error;
-+		}
-+	}
-+	*dev = se.bdev;
-+	return 0;
++	return a30s_blk_xfer(blk4k, count, false);
 +}
 +
-+/* Preserve the earlier opt-in, read-only register snapshot. */
- void
- sweet_emmc_probe(void)
- {
- 	uint32_t enabled = 0;
--	DTEntry node;
--	uintptr_t const *reg = NULL;
--	unsigned int reg_size = 0;
--	volatile uint8_t *base;
--
--	if (!PE_parse_boot_argn("emmcprobe", &enabled, sizeof(enabled)) || !enabled) {
--		return;
--	}
--	if (SecureDTLookupEntry(NULL, "/sweet-emmc", &node) != kSuccess ||
--	    SecureDTGetProperty(node, "reg", (void const **)&reg, &reg_size) != kSuccess ||
--	    reg_size < 2 * sizeof(uintptr_t) || reg[1] < EMMC_REG_SIZE) {
--		printf("SWEET eMMC probe: missing or invalid /sweet-emmc reg\n");
--		return;
--	}
--	base = (volatile uint8_t *)ml_io_map((vm_offset_t)reg[0], (vm_size_t)reg[1]);
--	if (base == NULL) {
--		printf("SWEET eMMC probe: MMIO mapping failed\n");
--		return;
--	}
--	printf("SWEET eMMC probe: pa=%p size=0x%lx ver=0x%08x hcon=0x%08x\n",
--	    (void *)reg[0], (unsigned long)reg[1],
--	    emmc_read(base, EMMC_VERID), emmc_read(base, EMMC_HCON));
--	printf("SWEET eMMC probe: ctrl=%08x pwr=%08x clkdiv=%08x clksrc=%08x clkena=%08x ctype=%08x\n",
--	    emmc_read(base, EMMC_CTRL), emmc_read(base, EMMC_PWREN),
--	    emmc_read(base, EMMC_CLKDIV), emmc_read(base, EMMC_CLKSRC),
--	    emmc_read(base, EMMC_CLKENA), emmc_read(base, EMMC_CTYPE));
--	printf("SWEET eMMC probe: cmd=%08x mintsts=%08x rintsts=%08x status=%08x cdetect=%08x\n",
--	    emmc_read(base, EMMC_CMD), emmc_read(base, EMMC_MINTSTS),
--	    emmc_read(base, EMMC_RINTSTS), emmc_read(base, EMMC_STATUS),
--	    emmc_read(base, EMMC_CDETECT));
--	printf("SWEET eMMC probe: uhs=%08x bmod=%08x dbaddr=%08x idsts=%08x (no writes issued)\n",
--	    emmc_read(base, EMMC_UHS), emmc_read(base, EMMC_BMOD),
--	    emmc_read(base, EMMC_DBADDR), emmc_read(base, EMMC_IDSTS));
-+	if (PE_parse_boot_argn("emmcprobe", &enabled, sizeof(enabled)) && enabled &&
-+	    emmc_map_controller() == 0) {
-+		printf("SWEET eMMC probe: ver=%08x hcon=%08x clksel=%08x status=%08x\n",
-+		    emmc_rd(REG_VERID), emmc_rd(REG_HCON), emmc_rd(REG_CLKSEL),
-+		    emmc_rd(REG_STATUS));
-+	}
- }
- #endif /* ARM64_BOARD_CONFIG_SWEET */
-diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
-index e6c74aa..d9b5744 100644
---- a/iokit/bsddev/IOKitBSDInit.cpp
-+++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -782,6 +782,21 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
- 		*oflags = 0;
- 		goto iofrootx;
- 	}
-+
-+	if (strcmp(rdBootVar, "emmcroot0") == 0) {
-+		extern int sweet_emmc_rootdev(dev_t *dev);
-+		OSSafeReleaseNULL(matching);
-+		int emmc_error = sweet_emmc_rootdev(root);
-+		if (emmc_error) {
-+			panic("IOFindBSDRoot: SWEET eMMC root %s unavailable: %d",
-+			    rdBootVar, emmc_error);
-+		}
-+		strlcpy(rootName, rdBootVar, rootNameSize);
-+		IOLog("BSD root: %s, major %d, minor %d\n", rootName,
-+		    major(*root), minor(*root));
-+		*oflags = 0;
-+		goto iofrootx;
-+	}
- #endif
++int
++a30s_blk_write(uint64_t blk4k, uint32_t count)
++{
++	return a30s_blk_xfer(blk4k, count, true);
++}
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 6b926fe..240cb89 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -114,6 +114,12 @@ static struct {
+ 	bool ready;
+ } su;
  
- //
++/* A30s: eMMC (dw_mmc) backend, bsd/dev/a30s_blk.c */
++static bool su_a30s;
++extern int a30s_blk_probe(vm_offset_t bounce, uint64_t bounce_pa, uint32_t bounce_size);
++extern int a30s_blk_read(uint64_t blk4k, uint32_t count);
++extern int a30s_blk_write(uint64_t blk4k, uint32_t count);
++
+ static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
+ static LCK_MTX_DECLARE(sweet_ufs_lock, &sweet_ufs_grp);
+ 
+@@ -263,6 +269,9 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
+ 	if (lba > UINT32_MAX || count > BOUNCE_SIZE / UFS_BLOCK) {
+ 		return EINVAL;
+ 	}
++	if (su_a30s) {
++		return a30s_blk_read(lba, count);
++	}
+ 	uint8_t cdb[10] = {
+ 		0x28, 0,
+ 		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+@@ -284,6 +293,9 @@ ufs_write_blocks(uint64_t lba, uint32_t count)
+ 		printf("SWEET UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
+ 		return EPERM;
+ 	}
++	if (su_a30s) {
++		return a30s_blk_write(lba, count);
++	}
+ 	uint8_t cdb[10] = {
+ 		0x2a, 0,
+ 		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+@@ -295,6 +307,9 @@ ufs_write_blocks(uint64_t lba, uint32_t count)
+ static int
+ ufs_sync_cache(void)
+ {
++	if (su_a30s) {
++		return 0;       /* eMMC cache stays off (S-Boot default) */
++	}
+ 	static const uint8_t cdb[10] = { 0x35 };       /* SYNCHRONIZE CACHE(10), whole LUN */
+ 	return ufs_scsi(cdb, sizeof(cdb), 0, false);
+ }
+@@ -303,10 +318,15 @@ static int
+ ufs_find_partition(const char *want)
+ {
+ 	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
+-	int error = ufs_read_blocks(1, 1);
++	/* A30s eMMC: 512-byte sectors, GPT header at byte 512 */
++	uint32_t sec = su_a30s ? 512u : UFS_BLOCK;
++	int error = su_a30s ? ufs_read_blocks(0, 1) : ufs_read_blocks(1, 1);
+ 	if (error) {
+ 		return error;
+ 	}
++	if (su_a30s) {
++		b += 512;
++	}
+ 	if (memcmp(b, "EFI PART", 8) != 0) {
+ 		printf("SWEET UFS: LUN %u has no GPT\n", su.lun);
+ 		return ENXIO;
+@@ -320,7 +340,15 @@ ufs_find_partition(const char *want)
+ 		printf("SWEET UFS: unsupported GPT entries %u x %u\n", nent, esz);
+ 		return ENXIO;
+ 	}
+-	error = ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
++	b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	if (su_a30s) {
++		/* entries start at a 512-byte sector: read the 4 KiB blocks around them */
++		uint64_t byte = entry_lba * sec;
++		error = ufs_read_blocks(byte / UFS_BLOCK, (uint32_t)((byte % UFS_BLOCK + nent * esz + UFS_BLOCK - 1) / UFS_BLOCK));
++		b += byte % UFS_BLOCK;
++	} else {
++		error = ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
++	}
+ 	if (error) {
+ 		return error;
+ 	}
+@@ -345,6 +373,16 @@ ufs_find_partition(const char *want)
+ 		if (last < first) {
+ 			return ENXIO;
+ 		}
++		if (su_a30s) {
++			/* sectors -> 4 KiB blocks; the partition must start 4 KiB aligned */
++			if (first % (UFS_BLOCK / sec)) {
++				printf("SWEET UFS: partition \"%s\" starts at unaligned sector 0x%llx\n", want, first);
++				return ENXIO;
++			}
++			su.first_block = first / (UFS_BLOCK / sec);
++			su.nblocks = (last - first + 1) / (UFS_BLOCK / sec);
++			return 0;
++		}
+ 		su.first_block = first;
+ 		su.nblocks = last - first + 1;
+ 		return 0;
+@@ -592,10 +630,11 @@ sweet_ufs_init(void)
+ 	char want[64] = "userdata";
+ 	int error;
+ 
+-	if (SecureDTLookupEntry(NULL, "/sweet-ufs", &node) != kSuccess ||
++	bool a30s_node = SecureDTLookupEntry(NULL, "/arm-io/dwmmc0", &node) == kSuccess;
++	if (!a30s_node && (SecureDTLookupEntry(NULL, "/sweet-ufs", &node) != kSuccess ||
+ 	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
+-	    size < 2 * sizeof(uintptr_t)) {
+-		printf("SWEET UFS: no /sweet-ufs node in the device tree\n");
++	    size < 2 * sizeof(uintptr_t))) {
++		printf("SWEET UFS: no /sweet-ufs or /arm-io/dwmmc0 node in the device tree\n");
+ 		return ENXIO;
+ 	}
+ 	PE_parse_boot_argn("ufsroot", want, sizeof(want));
+@@ -607,7 +646,9 @@ sweet_ufs_init(void)
+ 	su.cache = (cache == 1);
+ 	su.wait = (wait == 1);
+ 
+-	su.regs = ml_io_map(reg[0], reg[1]);
++	if (!a30s_node) {
++		su.regs = ml_io_map(reg[0], reg[1]);
++	}
+ 	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		printf("SWEET UFS: no contiguous DMA memory\n");
+@@ -622,6 +663,14 @@ sweet_ufs_init(void)
+ 	su.secsize = DEV_BSIZE;
+ 
+ 	lck_mtx_lock(&sweet_ufs_lock);
++	if (a30s_node) {
++		error = a30s_blk_probe(su.dma + DMA_BOUNCE, su.dma_pa + DMA_BOUNCE, BOUNCE_SIZE);
++		su_a30s = (error == 0);
++		if (!error) {
++			error = ufs_find_partition(want);
++		}
++		goto probed;
++	}
+ 	error = ufs_take_over_host();
+ 	if (!error) {
+ 		static const uint8_t tur[6] = { 0x00 };
+@@ -632,6 +681,7 @@ sweet_ufs_init(void)
+ 	if (!error) {
+ 		error = ufs_find_partition(want);
+ 	}
++probed:
+ 	lck_mtx_unlock(&sweet_ufs_lock);
+ 	if (error) {
+ 		return error;

@@ -31,7 +31,7 @@ parsed_node = next(child for child in parsed_arm_io.children if child.name == 'd
 assert parsed_node.prop('reg') == props['reg']
 
 # The legacy probe remains a strictly read-only snapshot, independent of the
-# separate opt-in block driver.
+# opt-in block backend integrated into sweet_ufs.c.
 probe = (ROOT / 'xnu/patches/0086-a30s-emmc-readonly-probe.patch').read_text()
 assert 'PE_parse_boot_argn("emmcprobe"' in probe
 assert 'emmc_read(base,' in probe
@@ -39,12 +39,34 @@ assert 'emmc_write' not in probe
 assert 'EMMC_CMDARG' not in probe and 'EMMC_DATA' not in probe
 assert not re.search(r'\*\(volatile uint32_t \*\).*=', probe)
 
+# Patch 0088 follows the A40 layout: a dwmmc backend (a30s_blk.c) registered
+# in bsd/conf/files and called from upstream sweet_ufs.c (rd=ufsroot0 /
+# ufsroot= / ufsrw=1, no standalone emmcroot0 device).
 driver = (ROOT / 'xnu/patches/0088-a30s-dwmmc-emmc.patch').read_text()
-assert 'PE_parse_boot_argn("emmcw"' in driver
-assert 'se.writable = (rw == 1)' in driver
-assert 'lba - se.first_sector' in driver
-assert 'emmcroot0' in driver
-assert 'emmc_cmd(0, 0, CMD_INIT, NULL)' in driver
+assert 'diff --git a/bsd/conf/files b/bsd/conf/files' in driver
+assert '+bsd/dev/a30s_blk.c' in driver
+assert 'diff --git a/bsd/dev/a30s_blk.c b/bsd/dev/a30s_blk.c' in driver
+assert 'diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c' in driver
+assert 'SecureDTLookupEntry(NULL, "/arm-io/dwmmc0"' in driver
+assert 'pe_arm_get_soc_base_phys()' in driver
+assert 'static bool su_a30s;' in driver
+assert 'a30s_blk_probe(su.dma + DMA_BOUNCE' in driver
+assert 'su_a30s = (error == 0);' in driver
+assert 'return a30s_blk_read(lba, count);' in driver
+assert 'return a30s_blk_write(lba, count);' in driver
+assert 'su.first_block = first / (UFS_BLOCK / sec);' in driver
+assert 'su.nblocks = (last - first + 1) / (UFS_BLOCK / sec);' in driver
+assert 'uint32_t sec = su_a30s ? 512u : UFS_BLOCK;' in driver
+assert 'emmcroot0' not in driver
+assert 'emmcw' not in driver
+
+diagnostics = (ROOT / 'xnu/patches/0089-a30s-emmc-root-mount-diagnostics.patch').read_text()
+assert 'SWEET root selection:' in diagnostics
+assert 'SWEET root mount:' in diagnostics
+assert 'emmcroot0' not in diagnostics
+assert 'IOKitBSDInit.cpp' not in diagnostics
+assert 'sweet_emmc_rootdev' not in diagnostics
+
 print('A30s eMMC ADT: PASS (SOC-relative windows, bus width, non-removable)')
 print('A30s eMMC probe: PASS (opt-in, read-only register snapshot)')
-print('A30s eMMC block device: PASS (writes opt-in, partition-bounded)')
+print('A30s eMMC root backend: PASS (a30s_blk.c in sweet_ufs, ufsroot0, partition-bounded)')

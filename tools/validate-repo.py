@@ -115,9 +115,13 @@ def validate_shell_scripts(verbose=False):
 
     for path in sh_files:
         rel = os.path.relpath(path, REPO_ROOT)
-        res = subprocess.run(['bash', '-n', path], capture_output=True, text=True)
+        # Feed LF-normalized contents on stdin: on Windows `bash` (WSL) cannot
+        # open a native `C:\...` path, and CRLF checkouts would fail bash -n.
+        with open(path, 'rb') as f:
+            data = f.read().replace(b'\r\n', b'\n')
+        res = subprocess.run(['bash', '-n'], input=data, capture_output=True)
         if res.returncode != 0:
-            errors.append(f"{rel}: {res.stderr.strip()}")
+            errors.append(f"{rel}: {res.stderr.decode(errors='replace').strip()}")
         elif verbose:
             print(f"    [OK] {rel}")
 
