@@ -168,6 +168,7 @@ jobs:
           # Inspect actual SWEET clang compile commands. The target setting must
           # be the last architecture selector, after Apple's `-arch` option.
           python3 - <<'PY'
+          import re
           import shlex
           from pathlib import Path
           commands = []
@@ -179,8 +180,15 @@ jobs:
                   args = shlex.split(line)
               except ValueError:
                   continue
-              if "firehose_buffer.c" in line and "-target" in args:
-                  firehose_commands.append(args)
+              if "firehose_buffer.c" in line and "-c" in args:
+                  # Xcode 16 passes most flags in an @response file; expand it in place.
+                  expanded = []
+                  for arg in args:
+                      if arg.startswith("@") and arg.endswith(".resp"):
+                          expanded += shlex.split(Path(arg[1:]).read_text())
+                      else:
+                          expanded.append(arg)
+                  firehose_commands.append(expanded)
               if "ARM64_BOARD_CONFIG_SWEET" not in line:
                   continue
               selectors = [arg for arg in args if arg.startswith(("-march=", "-mcpu="))]
@@ -206,7 +214,7 @@ jobs:
           target_pos = next((i for i, arg in enumerate(firehose[:-1]) if arg == "-target"), -1)
           xnu_std_headers = next((arg[2:] for arg in firehose if arg.startswith("-I") and arg.endswith("/xnu/EXTERNAL_HEADERS")), "")
           xnu_bsd_headers = next((arg[2:] for arg in firehose if arg.startswith("-I") and arg.endswith("/xnu/bsd")), "")
-          if (target != "arm64-apple-macos14.0" or not target_cpu
+          if (not re.fullmatch(r"arm64-apple-macos[0-9.]+", target) or not target_cpu
                   or not xnu_std_headers or not xnu_bsd_headers
                   or "-ffreestanding" not in firehose
                   or firehose[target_cpu[-1]] != "-mcpu=cortex-a53+crypto"
