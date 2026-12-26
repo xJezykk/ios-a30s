@@ -4,10 +4,13 @@
 #   P1 probe (default):   ./build.sh                    -> out/shim-a30s-p1.img
 #   XNU payload build:    ./build.sh PAYLOAD [OUT]      -> out/shim-a30s-p2.img
 #   Read-only diagnostics: ./build.sh DIAG [OUT]        -> out/shim-a30s-diag.img
+#   Copy S-Boot header fields from a TWRP boot backup:
+#                         BOOT_TEMPLATE=backup.img ./build.sh PAYLOAD [OUT]
 # The payload (mkpayload.py output) is appended to a copy of out/Image
 # behind the linker-script info block _payload_info; loader.c finds it
 # PC-relatively, so SBOOT's drifting load base (P1.5c) never matters.
 set -euo pipefail
+CALLER_PWD=$PWD
 cd "$(dirname "$0")"
 
 CC="clang --target=aarch64-unknown-none-elf"
@@ -16,6 +19,17 @@ CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align
 MODE="boot"
 PAYLOAD="${1:-}"
 OUTIMG="${2:-out/shim-a30s-p2.img}"
+BOOT_TEMPLATE="${BOOT_TEMPLATE:-}"
+if [ -n "$BOOT_TEMPLATE" ]; then
+	case "$BOOT_TEMPLATE" in
+		/*) ;;
+		*) BOOT_TEMPLATE="$CALLER_PWD/$BOOT_TEMPLATE" ;;
+	esac
+	[ -f "$BOOT_TEMPLATE" ] || {
+		echo "error: boot header template not found: $BOOT_TEMPLATE" >&2
+		exit 1
+	}
+fi
 KIMG="out/Image"
 ELF="out/shim.elf"
 SOURCES="start.S a30s.c console.c loader.c"
@@ -95,10 +109,15 @@ open('out/ramdisk.bin', 'wb').write(data)
 EOF
 fi
 
-mkbootimg --header_version 1 --kernel "$KIMG" --ramdisk out/ramdisk.bin \
-	--base 0x10000000 --kernel_offset 0x8000 --ramdisk_offset 0x10008000 \
-	--tags_offset 0x10000100 --pagesize 2048 \
-	--cmdline "console=ram" -o "$OUTIMG"
+if [ -n "$BOOT_TEMPLATE" ]; then
+	python3 ../tools/packboot.py "$KIMG" out/ramdisk.bin "$OUTIMG" \
+		--like "$BOOT_TEMPLATE"
+else
+	mkbootimg --header_version 1 --kernel "$KIMG" --ramdisk out/ramdisk.bin \
+		--base 0x10000000 --kernel_offset 0x8000 --ramdisk_offset 0x10008000 \
+		--tags_offset 0x10000100 --pagesize 2048 \
+		--cmdline "console=ram" -o "$OUTIMG"
+fi
 
 ls -l "$KIMG" "$OUTIMG"
 python3 - "$OUTIMG" "$KIMG" <<'EOF'

@@ -8,8 +8,8 @@ permissions:
 
 jobs:
   build-root:
-    # macos-14 is the supported runner label (macos-latest currently resolves
-    # to an arm64 image this repository cannot start on).
+    # macOS 14 arm64 runner configurations are no longer supported; use
+    # macos-15 explicitly rather than a floating macos-latest label.
     runs-on: macos-15
     timeout-minutes: 180
     steps:

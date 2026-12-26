@@ -39,9 +39,10 @@ env:
 
 jobs:
   build:
-    # macos-14 still ships Xcode 15.x: its iig matches the xnu-8796 IORPC ABI
-    # (Xcode 16's iig emits IORPC.kernelContent, which this xnu lacks)
-    runs-on: macos-14
+    # macOS 14 arm64 runners are no longer supported. macos-15's oldest
+    # installed Xcode is 16.0; patch 0090 supplies the IORPC.kernelContent
+    # field that Xcode 16's iig expects for this xnu-8796 ABI.
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -93,7 +94,7 @@ jobs:
       - name: Install dependencies and select Xcode
         run: |
           brew install jq gum bash cmake ninja
-          # build.sh checks xcodes, while Xcode is preinstalled on macos-14.
+          # build.sh checks xcodes, while Xcode is preinstalled on macos-15.
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
           sw_vers
@@ -154,6 +155,8 @@ jobs:
           grep -F 'MACHINE_FLAGS_ARM64_SWEET = -DARM64_BOARD_CONFIG_SWEET' dxb/xnu/makedefs/MakeInc.def
           grep -F 'LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY -DSWEET_4K_USERVA=1 -mcpu=cortex-a53+crypto' dxb/xnu/makedefs/MakeInc.def
           grep -F '&& !defined(SWEET_4K_USERVA)' dxb/xnu/osfmk/mach/arm/vm_param.h
+          grep -F 'kernelContent' dxb/xnu/iokit/IOKit/IORPC.h
+          grep -F '!rpc.kernelContent' dxb/xnu/iokit/Kernel/IOUserServer.cpp
           if grep -E '^[[:space:]]*#define[[:space:]]+__ARM_PAN_AVAILABLE__([[:space:]]|$)' dxb/xnu/pexpert/pexpert/arm64/SWEET.h; then
             echo 'Patch 0084 did not remove the SWEET PAN feature declaration' >&2
             exit 1
@@ -300,6 +303,7 @@ jobs:
           arch_config=${ARCH_CONFIG}
           machine_config=${MACHINE_CONFIG}
           applied_a30s_patch=0084-a30s-4k-user-va.patch
+          applied_xcode16_iig_patch=0090-xcode16-iig-kernelContent.patch
           verified_sweet_arch_flags=-mcpu=cortex-a53+crypto
           EOF
 
