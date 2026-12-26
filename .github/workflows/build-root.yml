@@ -1,0 +1,138 @@
+name: build-root
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-root:
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Disk before cleanup ==="
+          df -h /
+
+          # Keep the selected Xcode only; these tools do not need Xcode at all,
+          # but removing the unused copies and simulator runtimes frees the
+          # ~40+ GiB needed for the downloaded DMGs and sparse 16 GiB image.
+          ACTIVE_XCODE=""
+          if active_dev="$(xcode-select -p 2>/dev/null)"; then
+            if [[ "$active_dev" == /Applications/*.app/Contents/Developer ]]; then
+              ACTIVE_XCODE="$(cd "$(dirname "$(dirname "$active_dev")")" && pwd -P)"
+            fi
+          fi
+          echo "Keeping active Xcode: ${ACTIVE_XCODE:-none}"
+
+          for app in /Applications/Xcode*.app; do
+            [[ -e "$app" || -L "$app" ]] || continue
+            real="$(cd "$app" && pwd -P)"
+            if [[ -n "$ACTIVE_XCODE" && "$real" == "$ACTIVE_XCODE" ]]; then
+              continue
+            fi
+            echo "Removing unused $app"
+            sudo rm -rf "$app" || true
+          done
+
+          sudo rm -rf /Library/Developer/CoreSimulator || true
+          rm -rf \
+            "$HOME/Library/Developer/CoreSimulator" \
+            "$HOME/Library/Developer/Xcode/DerivedData" \
+            "$HOME/Library/Developer/Xcode/Archives" \
+            "$HOME/Library/Caches/Homebrew" \
+            "$HOME/Library/Caches/org.swift.swiftpm" \
+            "$HOME/Library/Android" \
+            "$HOME/hostedtoolcache/CodeQL" || true
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /opt/homebrew/share/android-commandlinetools \
+            /usr/local/share/dotnet \
+            /usr/local/go \
+            /usr/local/.ghcup \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium \
+            /opt/hostedtoolcache/CodeQL || true
+
+          min_kib=$((40 * 1024 * 1024))
+          avail_kib="$(df -Pk / | awk 'NR == 2 {print $4}')"
+          if (( avail_kib < min_kib )); then
+            echo "Still below 40 GiB free; removing the remaining Xcode"
+            if [[ -n "$ACTIVE_XCODE" ]]; then
+              sudo rm -rf "$ACTIVE_XCODE" || true
+            fi
+            sudo rm -rf /Applications/Xcode*.app || true
+            avail_kib="$(df -Pk / | awk 'NR == 2 {print $4}')"
+          fi
+
+          echo "=== Disk after cleanup ==="
+          df -h /
+          awk -v k="$avail_kib" 'BEGIN {printf "Available: %.1f GiB\n", k / 1048576}'
+          if (( avail_kib < min_kib )); then
+            echo "::error::Less than 40 GiB free after cleanup" >&2
+            exit 1
+          fi
+
+      - name: Install zstd
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v zstd >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install zstd
+          fi
+          zstd --version
+
+      - name: Download iPhone X 16.7.16 DMGs
+        shell: bash
+        run: |
+          set -euo pipefail
+          IPSW='https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/1158E502-D76D-4226-AA06-ED5E30CD1111/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw'
+          mkdir -p ipsw
+          for f in 087-86698-044.dmg 087-86593-047.dmg 087-86715-047.dmg; do
+            python3 tools/remotezip.py "$IPSW" "$f" ipsw
+            test -s "ipsw/$f"
+          done
+          ls -lh ipsw
+
+      - name: Build A30s root image
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/sbin:$PATH"
+          test -x "$(command -v hdiutil)"
+          test -x "$(command -v newfs_hfs)"
+          python3 tools/mkroot.py \
+            ipsw/087-86698-044.dmg \
+            ipsw/087-86593-047.dmg \
+            ipsw/087-86715-047.dmg \
+            root.img 16
+          test -s root.img
+          ls -lh root.img
+          rm -rf ipsw
+
+      - name: Compress root image
+        shell: bash
+        run: |
+          set -euo pipefail
+          zstd -T0 -f -o root.img.zst root.img
+          test -s root.img.zst
+          shasum -a 256 root.img.zst
+          rm -f root.img
+          ls -lh root.img.zst
+          df -h /
+
+      - name: Upload root.img.zst
+        uses: actions/upload-artifact@v4
+        with:
+          name: a30s-root-img-${{ github.sha }}
+          path: root.img.zst
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
