@@ -35,8 +35,8 @@ jobs:
           echo "Keeping active Xcode: ${ACTIVE_XCODE:-none}"
 
           for app in /Applications/Xcode*.app; do
-            [[ -e "$app" || -L "$app" ]] || continue
-            real="$(cd "$app" && pwd -P)"
+            [[ -e "$app" ]] || continue
+            real="$(cd "$app" 2>/dev/null && pwd -P)" || continue
             if [[ -n "$ACTIVE_XCODE" && "$real" == "$ACTIVE_XCODE" ]]; then
               continue
             fi
