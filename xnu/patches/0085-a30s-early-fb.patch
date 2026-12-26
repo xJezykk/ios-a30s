@@ -92,6 +92,6 @@ index 6928957..66c69c5 100644
 +#define EARLY_WIDTH 720u	/* a30s patch 0085: S6E8FC1 panel, stride 2880 B */
 +#define EARLY_HEIGHT 1560u
 +#define EARLY_STRIDE (2880u / 4)
- #define EARLY_SCALE 2u
+ #define EARLY_SCALE 1u
  #define EARLY_CELL_W (8u * EARLY_SCALE)
  #define EARLY_CELL_H (16u * EARLY_SCALE)
