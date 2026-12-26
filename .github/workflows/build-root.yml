@@ -10,7 +10,7 @@ jobs:
   build-root:
     # macos-14 is the supported runner label (macos-latest currently resolves
     # to an arm64 image this repository cannot start on).
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 180
     steps:
       - name: Checkout repository
