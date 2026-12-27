@@ -37,7 +37,7 @@ For the A30s payload, use the verified CI kernel with the A30s ADT:
 ```bash
 python3 tools/mkadt-a30s.py a30s.adt
 python3 tools/mkpayload.py xnu/out/kernel.development.sweet a30s.adt payload.bin --cmdline \
-  'debug=0xc keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 cpus=1 sweetusb=0 sweetbattery=0 sweetfb_hz=30 sweetfb_noconsole=1'
+  'debug=0xc serial=3 -noprogress cpus=1 keepsyms=1 rd=ufsroot0 ufsroot=userdata ufsrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 sweetusb=0 sweetbattery=0 sweetfb_hz=30'
 ```
 
 Build the Android boot image with the shim as described in
