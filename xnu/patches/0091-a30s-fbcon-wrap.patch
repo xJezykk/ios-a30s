@@ -1,0 +1,58 @@
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 19f27cd..daaf1f5 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -707,8 +707,10 @@ register_serial_functions(struct pe_serial_functions *fns)
+  *   reg    = <phys size>       absolute physical address, not arm-io relative
+  *   width, height              pixels
+  *   stride                     bytes per line, 32bpp
+- * Lines wrap back to the top instead of scrolling; the line after the cursor
+- * is kept blank so the newest output is easy to find.
++ * Lines wrap back to the top instead of scrolling.  When the cursor reaches
++ * the bottom of the display the whole framebuffer is cleared before wrapping
++ * to row 0, so new output is visible from the top instead of being mixed
++ * with stale lines that remain below it.
+  */
+ 
+ extern unsigned char iso_font[256 * 16];
+@@ -732,11 +734,28 @@ fbcon_clear_row(uint32_t row)
+ 	}
+ }
+ 
++static void
++fbcon_clear_screen(void)
++{
++	for (uint32_t y = 0; y < fbcon_height; y++) {
++		volatile uint32_t *line = fbcon_base + y * (fbcon_stride / 4);
++		for (uint32_t x = 0; x < fbcon_width; x++) {
++			line[x] = FBCON_BG;
++		}
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
+ static void
+ fbcon_newline(void)
+ {
+ 	fbcon_col = 0;
+-	fbcon_row = (fbcon_row + 1) % fbcon_rows;
++	if (fbcon_row + 1 >= fbcon_rows) {
++		fbcon_clear_screen();
++		fbcon_row = 0;
++		return;
++	}
++	fbcon_row++;
+ 	fbcon_clear_row(fbcon_row);
+ 	fbcon_clear_row((fbcon_row + 1) % fbcon_rows);
+ }
+@@ -747,9 +766,7 @@ fbcon_init(void)
+ 	fbcon_cols = fbcon_width / (8 * FBCON_SCALE);
+ 	fbcon_rows = fbcon_height / (16 * FBCON_SCALE);
+ 	fbcon_col = fbcon_row = 0;
+-	for (uint32_t r = 0; r < fbcon_rows; r++) {
+-		fbcon_clear_row(r);
+-	}
++	fbcon_clear_screen();
+ }
+ 
+ static unsigned int

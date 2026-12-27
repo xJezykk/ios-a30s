@@ -110,6 +110,13 @@ yet been compiled by the CI XNU build or tested on the A30s phone.
   CMD13 card-ready check so a future CI build can locate the last completed
   step around `sweet_ufs_init()` / `dw_probe()`.
 - Patch 0085 makes `sweet_early_putc()` issue `dsb sy` on every output path.
+- Patch 0091 updates `sweet-fbcon` (`fbcon_newline()` / `fbcon_init()`): when
+  the cursor advances past the last row it clears the whole framebuffer and
+  wraps to row 0 instead of wrapping modulo rows while leaving stale text on
+  screen. This keeps `bsd_init()`, `sweet_ufs_init()`, `a30s_blk_probe()`, and
+  userland output visible from the top of the 720x1560 panel.
+- `tools/build-a30s-boot.sh` remains on `debug=0xc`; the local `debug=0x8`
+  test image was built directly with `mkpayload.py` without changing the repo.
 - `sweet_early` is not active during `bsd_init()`: patch 0012 calls
   `sweet_early_disable()` in `arm_init()` after `kprintf` startup whenever
   `serial_init()` returns success. On A30s, the `sweet-fbcon` framebuffer
