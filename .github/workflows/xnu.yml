@@ -189,7 +189,7 @@ jobs:
                       else:
                           expanded.append(arg)
                   firehose_commands.append(expanded)
-              if "ARM64_BOARD_CONFIG_SWEET" not in line:
+              if "ARM64_BOARD_CONFIG_SWEET" not in line or "(" in line or ")" in line:
                   continue
               selectors = [arg for arg in args if arg.startswith(("-march=", "-mcpu="))]
               if selectors:
@@ -199,9 +199,7 @@ jobs:
           if not commands:
               raise SystemExit("no verbose SWEET clang compile commands found in build log")
           bad = [(selector, args) for selector, args, arch_pos, selector_pos in commands
-                 if "(" in selector or ")" in selector:
-                  continue
-              if selector != "-mcpu=cortex-a53+crypto"
+                 if selector != "-mcpu=cortex-a53+crypto"
                  or any("+lse" in arg.lower() for arg in args)
                  or not arch_pos or not selector_pos or selector_pos[-1] < arch_pos[-1]]
           if bad:
