@@ -12,10 +12,10 @@ index ecf62bb..c139799 100644
  bsd/dev/sweet_keys.c			standard
 diff --git a/bsd/dev/a30s_blk.c b/bsd/dev/a30s_blk.c
 new file mode 100644
-index 0000000..00a52ed
+index 0000000..5d1760f
 --- /dev/null
 +++ b/bsd/dev/a30s_blk.c
-@@ -0,0 +1,471 @@
+@@ -0,0 +1,475 @@
 +/*
 + * A30s block backend for bsd/dev/sweet_ufs.c (same 4 KiB "device block"
 + * interface and the same 1 MiB bounce buffer as the UFS path):
@@ -365,6 +365,7 @@ index 0000000..00a52ed
 +{
 +	static const uint16_t snap[12] = { 0x000, 0x010, 0x008, 0x018, 0x048, 0x044, 0x02c, 0x028,
 +		                           0x030, 0x074, 0x0a8, 0x06c };
++	printf("A30s MMC: before first MMIO read (VERID)\n");
 +	for (int i = 0; i < 12; i++) {
 +		dw_boot[i] = r32(snap[i]);
 +	}
@@ -396,6 +397,7 @@ index 0000000..00a52ed
 +	w32(DW_TMOUT, 0xffffffff);
 +	w32(DW_RINTSTS, 0xffffffff);
 +	/* eMMC RCA: S-Boot (like Linux) assigns 1; check, else try 2 */
++	printf("A30s MMC: before dw_card_ready (CMD13)\n");
 +	if (dw_card_ready() != 0) {
 +		dw_rca = 2;
 +		if (dw_card_ready() != 0) {
@@ -429,6 +431,8 @@ index 0000000..00a52ed
 +		return ENOENT;
 +	}
 +	uint64_t pa = (uint64_t)pe_arm_get_soc_base_phys() + reg[0];
++	printf("A30s MMC: before ml_io_map pa 0x%llx size 0x%llx\n",
++	    (unsigned long long)pa, (unsigned long long)reg[1]);
 +	a30s_regs = ml_io_map((vm_offset_t)pa, (vm_size_t)reg[1]);
 +	if (!a30s_regs) {
 +		printf("A30s MMC: MMIO map failed for 0x%llx\n", pa);
@@ -488,7 +492,7 @@ index 0000000..00a52ed
 +	return a30s_blk_xfer(blk4k, count, true);
 +}
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
-index 6b926fe..240cb89 100644
+index 6b926fe..6908062 100644
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
 @@ -114,6 +114,12 @@ static struct {
@@ -600,7 +604,7 @@ index 6b926fe..240cb89 100644
  		return ENXIO;
  	}
  	PE_parse_boot_argn("ufsroot", want, sizeof(want));
-@@ -607,7 +646,9 @@ sweet_ufs_init(void)
+@@ -607,7 +646,10 @@ sweet_ufs_init(void)
  	su.cache = (cache == 1);
  	su.wait = (wait == 1);
  
@@ -608,14 +612,16 @@ index 6b926fe..240cb89 100644
 +	if (!a30s_node) {
 +		su.regs = ml_io_map(reg[0], reg[1]);
 +	}
++	printf("SWEET UFS: before kmem_alloc_contig\n");
  	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
  	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
  		printf("SWEET UFS: no contiguous DMA memory\n");
-@@ -622,6 +663,14 @@ sweet_ufs_init(void)
+@@ -622,6 +664,15 @@ sweet_ufs_init(void)
  	su.secsize = DEV_BSIZE;
  
  	lck_mtx_lock(&sweet_ufs_lock);
 +	if (a30s_node) {
++		printf("SWEET UFS: before a30s_blk_probe\n");
 +		error = a30s_blk_probe(su.dma + DMA_BOUNCE, su.dma_pa + DMA_BOUNCE, BOUNCE_SIZE);
 +		su_a30s = (error == 0);
 +		if (!error) {
@@ -626,7 +632,7 @@ index 6b926fe..240cb89 100644
  	error = ufs_take_over_host();
  	if (!error) {
  		static const uint8_t tur[6] = { 0x00 };
-@@ -632,6 +681,7 @@ sweet_ufs_init(void)
+@@ -632,6 +683,7 @@ sweet_ufs_init(void)
  	if (!error) {
  		error = ufs_find_partition(want);
  	}

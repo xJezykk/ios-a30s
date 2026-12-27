@@ -103,6 +103,22 @@ yet been compiled by the CI XNU build or tested on the A30s phone.
    image. Capture the screen, any ADB/TWRP logs, and the persistent kernel log
    from the end of userdata.
 
+## Console diagnostics (2026-12-27)
+
+- Patch 0088 adds `printf` breadcrumbs before `kmem_alloc_contig()`,
+  `a30s_blk_probe()`, `ml_io_map()`, the first DW-MMC MMIO snapshot, and the
+  CMD13 card-ready check so a future CI build can locate the last completed
+  step around `sweet_ufs_init()` / `dw_probe()`.
+- Patch 0085 makes `sweet_early_putc()` issue `dsb sy` on every output path.
+- `sweet_early` is not active during `bsd_init()`: patch 0012 calls
+  `sweet_early_disable()` in `arm_init()` after `kprintf` startup whenever
+  `serial_init()` returns success. On A30s, the `sweet-fbcon` framebuffer
+  serial function is registered, so `serial_init()` returns 1 and
+  `serial=3` selects the serial console. Normal `printf` text then drains via
+  `console_write()` / `cons_ops[SERIAL]` to `sweet_fbcon`, and `PE_kputc`
+  becomes `serial_putc_crlf` (also `sweet_fbcon`); neither path uses
+  `sweet_early_putc()`.
+
 ## Known limitations
 
 The A30s driver inherits the A40 polled PIO implementation and the assumption
