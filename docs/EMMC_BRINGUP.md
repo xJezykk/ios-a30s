@@ -126,6 +126,34 @@ yet been compiled by the CI XNU build or tested on the A30s phone.
   becomes `serial_putc_crlf` (also `sweet_fbcon`); neither path uses
   `sweet_early_putc()`.
 
+## CPU handoff diagnostics (2026-12-28)
+
+- Hardware test of kernel `cbdbc51` reached `SWEET FB: AppleCLCD ...` but
+  produced no `SWEET CPU:` or `SWEETTRACE: A30S_BSD_INIT_ENTER` output.
+  Source review showed `kperf_init_early()` -> `ml_wait_max_cpus()` runs
+  after `PE_lockdown_iokit()` and before `bsd_init()`. `ml_set_max_cpus()` is
+  only called from `SweetCPU::startAll()`, so a missing `SweetCPU` match
+  leaves the boot thread blocked there.
+- Root cause 1: `SweetCPU` was registered with
+  `IONameMatch = 'qcom,kryo470'`, while `tools/mkadt-a30s.py` emits the CPU
+  node with `compatible = 'arm,cortex-a73'` and `device_type = 'cpu'`.
+  `IODTCompareNubName()` did not match the Kryo name, so the CPU was never
+  probed or registered.
+- Root cause 2: `SweetCPU::startAll()` required
+  `topology->boot_cpu->phys_id == 0`, but Exynos 7904 reports boot MPIDR
+  `0x80000100` (Aff1=1, Aff0=0) and the A30s ADT uses `reg = 0x100`.
+  `ml_get_cpu_number()` maps that to logical CPU 0, so boot validation must
+  accept any AFF0-aligned boot affinity instead of exact MPIDR 0.
+- Patch 0092 changes `SweetCPU` `IONameMatch` to `'arm,cortex-a73'`, relaxes
+  the boot-CPU check to logical CPU 0 with `(phys_id & 0xff) == 0`, adds
+  `SWEET CPU:` breadcrumbs for every `SweetCPU::start()` rejection/stage and
+  `startAll()` stage, and adds `SWEETTRACE: A30S_*` breadcrumbs around
+  `PE_lockdown_iokit()`, `vm_set_restrictions()`, `kperf_init_early()`, and
+  the `bsd_init()` call.
+- Validation: `git apply --check` against the patched `cbdbc51` XNU tree and
+  `python tools/validate-repo.py` passed. A new CI kernel build and an
+  explicitly approved hardware test are still required.
+
 ## Known limitations
 
 The A30s driver inherits the A40 polled PIO implementation and the assumption
