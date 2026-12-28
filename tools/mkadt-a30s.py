@@ -38,7 +38,7 @@ import adt  # noqa: E402
 
 # Kernel-managed RAM: bank2 usable band; see the module docstring.
 PHYS_BASE = 0xc4000000
-MEM_SIZE = 0x31300000		# 0xF5400000 (next reserved) - PHYS_BASE - PANIC_LOG_SIZE
+MEM_SIZE = 0x1bf00000		# 0xF5400000 (next reserved) - PHYS_BASE - PANIC_LOG_SIZE
 # Panic log buffer, carved off the TOP of the dram range and exposed to
 # XNU as /pram + /chosen/embedded-panic-log-size. Without it the kernel
 # hangs right after "kdp_core zlib memory" (reproduced upstream on QEMU
