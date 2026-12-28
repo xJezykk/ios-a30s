@@ -181,6 +181,13 @@ yet been compiled by the CI XNU build or tested on the A30s phone.
 
 ## Known limitations
 
+Patch 0097 is currently a diagnostic-only build: after PID 1 returns from
+`shared_region_map_and_slide_2_np()`, it deliberately panics with the saved
+`shared_region_check_np()` and map return codes. This leaves both values in
+the stable panic screen instead of relying on fast-scrolling console output.
+Do not use this build to test a complete userspace boot; remove or revise the
+diagnostic stop after recording the panic string.
+
 The A30s driver inherits the A40 polled PIO implementation and the assumption
 that S-Boot leaves the eMMC controller clocked with a usable card state. The
 live A30s snapshot (`CTRL=0x10`, `PWREN=1`, `CLKDIV=1`, `CLKENA=1`,

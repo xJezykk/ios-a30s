@@ -11,10 +11,12 @@
  	__unused struct proc                    *p,
  	struct shared_region_check_np_args      *uap,
  	__unused int                            *retvalp)
-@@ -2181,6 +2181,19 @@
+@@ -2181,6 +2181,21 @@
  	return error;
  }
  
++static int sweet_dsc_check_np_result = -1;
++
 +int
 +shared_region_check_np(
 +	struct proc                    *p,
@@ -23,7 +25,7 @@
 +{
 +	int error = sweet_shared_region_check_np(p, uap, retvalp);
 +	if (proc_getpid(p) == 1) {
-+		printf("SWEET DSC: shared_region_check_np -> %d\n", error);
++		sweet_dsc_check_np_result = error;
 +	}
 +	return error;
 +}
@@ -42,7 +44,7 @@
  	struct proc                                  *p,
  	struct shared_region_map_and_slide_2_np_args *uap,
  	__unused int                                 *retvalp)
-@@ -3002,6 +3015,19 @@
+@@ -3002,6 +3015,20 @@
  	return kr;
  }
  
@@ -54,7 +56,8 @@
 +{
 +	int error = sweet_shared_region_map_and_slide_2_np(p, uap, retvalp);
 +	if (proc_getpid(p) == 1) {
-+		printf("SWEET DSC: shared_region_map_and_slide_2_np -> %d\n", error);
++		panic("SWEET DSC: check_np=%d map_and_slide_2_np=%d",
++		    sweet_dsc_check_np_result, error);
 +	}
 +	return error;
 +}
