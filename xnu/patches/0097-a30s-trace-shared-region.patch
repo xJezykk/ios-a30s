@@ -1,0 +1,64 @@
+--- a/bsd/vm/vm_unix.c	2026-12-28 21:03:45.216203372 +0000
++++ b/bsd/vm/vm_unix.c	2026-12-28 21:03:45.217215002 +0000
+@@ -2082,8 +2082,8 @@
+  * ENOMEM	shared region is empty
+  * EFAULT	bad address for "start_address"
+  */
+-int
+-shared_region_check_np(
++static int
++sweet_shared_region_check_np(
+ 	__unused struct proc                    *p,
+ 	struct shared_region_check_np_args      *uap,
+ 	__unused int                            *retvalp)
+@@ -2181,6 +2181,19 @@
+ 	return error;
+ }
+ 
++int
++shared_region_check_np(
++	struct proc                    *p,
++	struct shared_region_check_np_args      *uap,
++	int                            *retvalp)
++{
++	int error = sweet_shared_region_check_np(p, uap, retvalp);
++	if (proc_getpid(p) == 1) {
++		printf("SWEET DSC: shared_region_check_np -> %d\n", error);
++	}
++	return error;
++}
++
+ 
+ static int
+ shared_region_copyin(
+@@ -2878,8 +2891,8 @@
+ #define SLIDE_AMOUNT_MASK ~SIXTEENK_PAGE_MASK
+ #endif
+ 
+-int
+-shared_region_map_and_slide_2_np(
++static int
++sweet_shared_region_map_and_slide_2_np(
+ 	struct proc                                  *p,
+ 	struct shared_region_map_and_slide_2_np_args *uap,
+ 	__unused int                                 *retvalp)
+@@ -3002,6 +3015,19 @@
+ 	return kr;
+ }
+ 
++int
++shared_region_map_and_slide_2_np(
++	struct proc                                  *p,
++	struct shared_region_map_and_slide_2_np_args *uap,
++	int                                 *retvalp)
++{
++	int error = sweet_shared_region_map_and_slide_2_np(p, uap, retvalp);
++	if (proc_getpid(p) == 1) {
++		printf("SWEET DSC: shared_region_map_and_slide_2_np -> %d\n", error);
++	}
++	return error;
++}
++
+ /*
+  * A syscall for dyld to use to map data pages that need load time relocation fixups.
+  * The fixups are performed by a custom pager during page-in, so the pages still appear
