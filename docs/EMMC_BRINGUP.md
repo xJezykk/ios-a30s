@@ -154,6 +154,31 @@ yet been compiled by the CI XNU build or tested on the A30s phone.
   `python tools/validate-repo.py` passed. A new CI kernel build and an
   explicitly approved hardware test are still required.
 
+## CPU startup timeout diagnostics (2026-12-28)
+
+- The hardware photo `IMG20261228025921.jpg` from the fixer boot of kernel
+  `86675d0` shows the patched `SweetCPU` path running far enough to reach the
+  `startAll()` wait loop, then panicking:
+  `SWEET CPU: cpu=0 startup timeout (reset/MMU/GIC/SGI)` at
+  `SweetCPU.cpp:194`. The earlier silent stall is resolved.
+- Source review found the GICv2 self-SGI helper encoded TargetListFilter in
+  the wrong bits of `GICD_SGIR`. GICv2 places TargetListFilter in bits
+  `[25:24]`; the old `GICD_SGIR_FILTER_SELF` value `2U << 8` landed in a
+  reserved field, leaving filter `0b00` (use CPUTargetList) with an empty
+  target list. The self-SGI was therefore never delivered, so the boot CPU
+  could enter `SweetCPU::initCPU(true)` and set `initialized = 1`, but
+  `cpu_signal_handler()` never ran and `SIGPdisabled` stayed set.
+- Patch 0093 (`0093-a30s-gicv2-self-sgi.patch`) fixes
+  `GICD_SGIR_FILTER_SELF` to `2U << 24` and adds diagnostics:
+  GICv2 register readbacks after `pe_init_fiq()` and after the self-SGI
+  write, `SWEET GIC v2: IPI` logging from `sleh_irq()`, a
+  `sweet_cpu_signal_state()` observer, and `startAll()` timeout output for
+  `initialized`, `signal_enabled`, raw `cpu_signal`, current CPU, and IRQ
+  mask state.
+- Validation: `git apply --check` against the patched `cbdbc51` XNU tree and
+  `python tools/validate-repo.py` passed. A new CI kernel build and an
+  explicitly approved hardware test are still required.
+
 ## Known limitations
 
 The A30s driver inherits the A40 polled PIO implementation and the assumption

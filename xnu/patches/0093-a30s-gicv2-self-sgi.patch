@@ -1,0 +1,117 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index ac752b7..c912a3b 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -23,6 +23,7 @@
+ 
+ extern "C" void sweet_secondary_entry(void);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
++extern "C" unsigned int sweet_cpu_signal_state(unsigned int cpu);
+ 
+ class SweetCPU;
+ static SweetCPU *sweet_cpus[MAX_CPUS];
+@@ -162,9 +163,14 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 		while (__atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) == 0 ||
+ 		    !sweet_cpu_signal_is_enabled(i)) {
+ 			if (mach_absolute_time() > deadline) {
+-				IOLog("SWEET CPU: cpu=%u mpidr=0x%x NOT alive after 5s\n",
+-				    i, topology->cpus[i].phys_id);
+-				panic("SWEET CPU: cpu=%u startup timeout (reset/MMU/GIC/SGI)", i);
++				uint32_t init = __atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE);
++				boolean_t sig_enabled = sweet_cpu_signal_is_enabled(i);
++				unsigned int sig_state = sweet_cpu_signal_state(i);
++				IOLog("SWEET CPU: cpu=%u mpidr=0x%x NOT alive after 5s initialized=%u signal_enabled=%d signal=0x%x current=%d irqs=%d\n",
++				    i, topology->cpus[i].phys_id, init, sig_enabled,
++				    sig_state, cpu_number(), ml_get_interrupts_enabled());
++				panic("SWEET CPU: cpu=%u startup timeout (initialized=%u signal_enabled=%d signal=0x%x)",
++				    i, init, sig_enabled, sig_state);
+ 			}
+ 			IOSleep(1);
+ 		}
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index b082a10..a8e5311 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -975,6 +975,19 @@ sweet_cpu_signal_is_enabled(unsigned int cpu)
+ 	cpu_data_t *cdp = CpuDataEntries[cpu].cpu_data_vaddr;
+ 	return cdp != NULL && !(os_atomic_load(&cdp->cpu_signal, acquire) & SIGPdisabled);
+ }
++
++unsigned int
++sweet_cpu_signal_state(unsigned int cpu)
++{
++	if (cpu >= MAX_CPUS) {
++		return 0;
++	}
++	cpu_data_t *cdp = CpuDataEntries[cpu].cpu_data_vaddr;
++	if (cdp == NULL) {
++		return 0;
++	}
++	return os_atomic_load(&cdp->cpu_signal, acquire);
++}
+ #endif
+ 
+ 
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index d6a25e6..aed6ec0 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1878,6 +1878,7 @@ sleh_irq(arm_saved_state_t *state)
+ 		pe_sweet_gic_eoi(iar);
+ 	} else if (intid < 16) {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);
++		kprintf("SWEET GIC v2: IPI intid=%u iar=0x%x\n", intid, iar);
+ 		/* Ack before handling so an IPI raised meanwhile is not lost */
+ 		pe_sweet_gic_eoi(iar);
+ 		__builtin_arm_isb(ISB_SY);
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index 6bb07db..137c5b9 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -278,10 +278,14 @@ pe_sweet_gic_eoi(uint32_t iar)
+ void
+ pe_sweet_gic_self_sgi(uint32_t intid)
+ {
++	uint32_t sgir = GICD_SGIR_FILTER_SELF | (intid & 0xF);
+ 	__builtin_arm_dsb(DSB_ISHST);
+-	sweet_gicd_write32(GICD_SGIR,
+-	    GICD_SGIR_FILTER_SELF | (intid & 0xF));
++	sweet_gicd_write32(GICD_SGIR, sgir);
+ 	__builtin_arm_isb(ISB_SY);
++	kprintf("SWEET GIC v2: self SGI intid=%u sgir=0x%x gicd_ctlr=0x%x isen=0x%x gicc_ctlr=0x%x pmr=0x%x\n",
++	    intid, sgir, sweet_gicd_read32(GICD_CTLR),
++	    sweet_gicd_read32(GICD_ISENABLER),
++	    sweet_gicc_read32(GICC_CTLR), sweet_gicc_read32(GICC_PMR));
+ }
+ 
+ void
+@@ -361,6 +365,10 @@ pe_init_fiq()
+ 	sweet_gicd_write32(GICD_CTLR,
+ 	    sweet_gicd_read32(GICD_CTLR) | GICD_CTLR_ENABLEGRP1);
+ 	__builtin_arm_isb(ISB_SY);
++	kprintf("SWEET GIC v2: init gicd_ctlr=0x%x gicc_ctlr=0x%x pmr=0x%x isen=0x%x igroupr0=0x%x\n",
++	    sweet_gicd_read32(GICD_CTLR), sweet_gicc_read32(GICC_CTLR),
++	    sweet_gicc_read32(GICC_PMR), sweet_gicd_read32(GICD_ISENABLER),
++	    sweet_gicd_read32(GICD_IGROUPR));
+ }
+ #else
+ void
+diff --git a/pexpert/pexpert/arm64/SWEET.h b/pexpert/pexpert/arm64/SWEET.h
+index 645da72..b55c56c 100644
+--- a/pexpert/pexpert/arm64/SWEET.h
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -132,7 +132,12 @@
+ #define GICD_ISENABLER                          0x100
+ #define GICD_IPRIORITYR                         0x400
+ #define GICD_SGIR                               0xF00
+-/* TargetListFilter = 0b10: interrupt the requesting CPU interface only */
+-#define GICD_SGIR_FILTER_SELF                   (2U << 8)
++/*
++ * GICD_SGIR bits [25:24] are TargetListFilter (0b10 = requesting CPU
++ * interface only; bits [23:16] CPUTargetList are ignored for this mode).
++ * 2U << 8 landed in a reserved field, leaving filter 0b00 with an empty
++ * target list so the SGI was never delivered.
++ */
++#define GICD_SGIR_FILTER_SELF                   (2U << 24)
+ 
+ #endif /* ! _PEXPERT_ARM64_SWEET_H */
