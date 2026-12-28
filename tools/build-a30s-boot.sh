@@ -32,7 +32,7 @@ for tool in python3 clang ld.lld llvm-objcopy llvm-nm llvm-readelf; do
 done
 
 mkdir -p "$OUTDIR"
-NORMAL_CMDLINE='debug=0xc serial=3 -noprogress cpus=1 keepsyms=1 rd=ufsroot0 ufsroot=userdata ufsrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 sweetusb=0 sweetbattery=0 sweetfb_hz=30'
+NORMAL_CMDLINE='debug=0xc serial=3 -noprogress cpus=1 keepsyms=1 rd=ufsroot0 ufsroot=userdata ufsrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 sweetusb=0 sweetbattery=0 sweetkeys=0 sweettouch=0 sweetfb_hz=30'
 FIXER_CMDLINE="$NORMAL_CMDLINE launchdsuffix=a30sfix"
 
 python3 "$ROOT/tools/mkadt-a30s.py" "$OUTDIR/a30s.adt"
