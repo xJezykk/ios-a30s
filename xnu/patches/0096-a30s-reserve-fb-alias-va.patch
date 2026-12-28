@@ -1,0 +1,18 @@
+--- a/osfmk/arm/pmap/pmap.c	2026-12-28 20:22:20.454828797 +0000
++++ b/osfmk/arm/pmap/pmap.c	2026-12-28 20:22:20.456149047 +0000
+@@ -2534,7 +2534,15 @@
+ 		low_global_vr_size = 0x2000000;
+ 	} else {
+ 		low_global_vr_mask = 0xFFFFFFFFFF800000;
++#if defined(SWEET)
++		/*
++		 * (a30s) Also cover the early framebuffer alias (patch 0085),
++		 * which ends at LOW_GLOBAL_BASE_ADDRESS + 0x1600000.
++		 */
++		low_global_vr_size = 0x1800000;
++#else
+ 		low_global_vr_size = 0x800000;
++#endif
+ 	}
+ 
+ 	if (((gVirtBase & low_global_vr_mask) != LOW_GLOBAL_BASE_ADDRESS) && (region_select == 2)) {
