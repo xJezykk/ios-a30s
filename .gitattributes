@@ -1,1 +1,2 @@
 xnu/patches/0098-a30s-a73-16k-no-lse.patch text eol=lf
+xnu/patches/0099-a30s-pid1-fault-diagnostics.patch text eol=lf

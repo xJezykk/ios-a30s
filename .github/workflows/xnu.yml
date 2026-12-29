@@ -368,7 +368,7 @@ jobs:
           kernel_config=${KERNEL_CONFIG}
           arch_config=${ARCH_CONFIG}
           machine_config=${MACHINE_CONFIG}
-          applied_a30s_patches=0082,0085-0093,0095,0097,0098
+          applied_a30s_patches=0082,0085-0093,0095,0097-0099
           excluded_a30s_patches=0083,0084,0094,0096
           applied_xcode16_iig_patch=0090-xcode16-iig-kernelContent.patch
           verified_sweet_arch_flags=-mcpu=cortex-a73+crypto

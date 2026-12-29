@@ -1,0 +1,43 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index c40c6ea..5c6666d 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -41,6 +41,7 @@
+ #include <kern/debug.h>
+ #include <kern/restartable.h>
+ #include <kern/socd_client.h>
++#include <kern/task.h>
+ #include <kern/thread.h>
+ #include <kern/zalloc_internal.h>
+ #include <mach/exception.h>
+@@ -1407,6 +1408,14 @@ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr
+ 		if (result == KERN_SUCCESS || result == KERN_ABORTED) {
+ 			return;
+ 		}
++#if defined(SWEET)
++		if (task_pid(get_threadtask(thread)) == 1) {
++			kprintf("SWEET PID1 VM fault: addr=0x%llx type=0x%x FSC=0x%x kr=%d pc=0x%llx sp=0x%llx\n",
++			    (unsigned long long)fault_addr, fault_type, fault_code, result,
++			    (unsigned long long)get_saved_state_pc(state),
++			    (unsigned long long)get_saved_state_sp(state));
++		}
++#endif
+ 
+ 		/*
+ 		 * vm_fault() should never return KERN_FAILURE for page faults from user space.
+@@ -1475,6 +1484,15 @@ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr
+ 	}
+ 
+ 	codes[1] = fault_addr;
++#if defined(SWEET)
++	if (task_pid(get_threadtask(thread)) == 1 && !is_vm_fault(fault_code)) {
++		kprintf("SWEET PID1 non-VM fault: addr=0x%llx type=0x%x FSC=0x%x kr=N/A code=0x%llx pc=0x%llx sp=0x%llx\n",
++		    (unsigned long long)fault_addr, fault_type, fault_code,
++		    (unsigned long long)codes[0],
++		    (unsigned long long)get_saved_state_pc(state),
++		    (unsigned long long)get_saved_state_sp(state));
++	}
++#endif
+ #if __has_feature(ptrauth_calls)
+ 	bool is_data_abort = (ESR_EC(esr) == ESR_EC_DABORT_EL0);
+ 	if (user_fault_addr_matches_pac_error_code(fault_addr, is_data_abort)) {
