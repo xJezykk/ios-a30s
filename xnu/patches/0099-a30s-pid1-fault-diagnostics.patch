@@ -1,41 +1,83 @@
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index c40c6ea..5c6666d 100644
+index c40c6ea..49470f3 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -41,6 +41,7 @@
+@@ -38,9 +38,12 @@
+ #include <arm64/monotonic.h>
+ #include <arm64/instructions.h>
+ 
++#include <kern/clock.h>
  #include <kern/debug.h>
++#include <kern/misc_protos.h>
  #include <kern/restartable.h>
  #include <kern/socd_client.h>
 +#include <kern/task.h>
  #include <kern/thread.h>
  #include <kern/zalloc_internal.h>
  #include <mach/exception.h>
-@@ -1407,6 +1408,14 @@ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr
+@@ -1207,6 +1210,18 @@ handle_pc_align(arm_saved_state_t *ss)
+ 	__builtin_unreachable();
+ }
+ 
++#if defined(SWEET)
++static void
++sweet_pid1_fault_delay(void)
++{
++	static int delayed;
++	if (!delayed) {
++		delayed = 1;
++		delay(30000000);
++	}
++}
++#endif
++
+ static void
+ handle_sp_align(arm_saved_state_t *ss)
+ {
+@@ -1217,6 +1231,15 @@ handle_sp_align(arm_saved_state_t *ss)
+ 	if (!PSR64_IS_USER(get_saved_state_cpsr(ss))) {
+ 		panic_with_thread_kernel_state("SP alignment exception from kernel.", ss);
+ 	}
++#if defined(SWEET)
++	thread_t thread = current_thread();
++	if (task_pid(get_threadtask(thread)) == 1) {
++		printf("SWEET PID1 SP alignment: type=SP_ALIGN addr=0x%llx pc=0x%llx\n",
++		    (unsigned long long)get_saved_state_sp(ss),
++		    (unsigned long long)get_saved_state_pc(ss));
++		sweet_pid1_fault_delay();
++	}
++#endif
+ 
+ 	exc = EXC_BAD_ACCESS;
+ #if __has_feature(ptrauth_calls)
+@@ -1407,6 +1430,15 @@ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr
  		if (result == KERN_SUCCESS || result == KERN_ABORTED) {
  			return;
  		}
 +#if defined(SWEET)
 +		if (task_pid(get_threadtask(thread)) == 1) {
-+			kprintf("SWEET PID1 VM fault: addr=0x%llx type=0x%x FSC=0x%x kr=%d pc=0x%llx sp=0x%llx\n",
++			printf("SWEET PID1 VM fault: addr=0x%llx type=0x%x FSC=0x%x kr=%d pc=0x%llx sp=0x%llx\n",
 +			    (unsigned long long)fault_addr, fault_type, fault_code, result,
 +			    (unsigned long long)get_saved_state_pc(state),
 +			    (unsigned long long)get_saved_state_sp(state));
++			sweet_pid1_fault_delay();
 +		}
 +#endif
  
  		/*
  		 * vm_fault() should never return KERN_FAILURE for page faults from user space.
-@@ -1475,6 +1484,15 @@ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr
+@@ -1475,6 +1507,16 @@ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr
  	}
  
  	codes[1] = fault_addr;
 +#if defined(SWEET)
 +	if (task_pid(get_threadtask(thread)) == 1 && !is_vm_fault(fault_code)) {
-+		kprintf("SWEET PID1 non-VM fault: addr=0x%llx type=0x%x FSC=0x%x kr=N/A code=0x%llx pc=0x%llx sp=0x%llx\n",
++		printf("SWEET PID1 non-VM fault: addr=0x%llx type=0x%x FSC=0x%x kr=N/A code=0x%llx pc=0x%llx sp=0x%llx\n",
 +		    (unsigned long long)fault_addr, fault_type, fault_code,
 +		    (unsigned long long)codes[0],
 +		    (unsigned long long)get_saved_state_pc(state),
 +		    (unsigned long long)get_saved_state_sp(state));
++		sweet_pid1_fault_delay();
 +	}
 +#endif
  #if __has_feature(ptrauth_calls)
