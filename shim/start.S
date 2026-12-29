@@ -81,6 +81,88 @@ el1_entry:
 	b	4b
 
 /*
+ * Stage 2 A73/A53 probe entry.
+ *
+ * PSCI CPU_ON records this physical entry point and the Exynos-PMUCAL
+ * write powers the core; the core arrives here MMU/caches off in the
+ * Stage 2 design.  It records MIDR_EL1, MPIDR_EL1 and ID_AA64MMFR0_EL1
+ * into a slot chosen by MPIDR.Aff1 (0 = A73, 1 = A53 witness) and parks
+ * in WFE.  The boot A53 prints the records on the framebuffer.
+ *
+ * Wake-sequence concept (PSCI CPU_ON entry + Exynos-PMU power-on) was
+ * studied in tlfares/iOS16-on-A40 loader/loader16.c (unlicensed
+ * reference, commit 43261be); this entry is written independently for
+ * ios-a30s and uses only public ARM system registers.
+ */
+	.globl	stage2_entry
+stage2_entry:
+	msr	daifset, #0xf
+	mrs	x9, CurrentEL
+	lsr	x9, x9, #2
+	cmp	x9, #2
+	b.eq	st2_el2
+	cmp	x9, #1
+	b.eq	st2_el1
+	b	st2_park
+
+st2_el2:
+	/* Same EL1 handoff state as the boot path (AArch64, DAIF masked). */
+	mov	x9, #(1 << 31)		/* HCR_EL2.RW */
+	msr	hcr_el2, x9
+	msr	cptr_el2, xzr
+	mov	x9, #3
+	msr	cnthctl_el2, x9
+	msr	cntvoff_el2, xzr
+	movz	x9, #0x0800
+	movk	x9, #0x30d0, lsl #16	/* RES1, MMU/caches off */
+	msr	sctlr_el1, x9
+	adr	x9, st2_el1
+	msr	elr_el2, x9
+	mov	x9, #0x3c5		/* EL1h, DAIF masked */
+	msr	spsr_el2, x9
+	isb
+	eret
+
+st2_el1:
+	/* Keep the handoff state: MMU off, D/I caches off, empty TLB/I$. */
+	mrs	x9, sctlr_el1
+	bic	x9, x9, #(1 << 0)
+	bic	x9, x9, #(1 << 2)
+	bic	x9, x9, #(1 << 12)
+	msr	sctlr_el1, x9
+	dsb	sy
+	tlbi	vmalle1
+	ic	iallu
+	dsb	sy
+	isb
+
+	mrs	x3, mpidr_el1
+	mrs	x4, midr_el1
+	mrs	x5, id_aa64mmfr0_el1
+	ubfx	x6, x3, #8, #8		/* MPIDR.Aff1 */
+	adr	x7, stage2_rec_a73
+	cbz	x6, st2_slot
+	adr	x7, stage2_rec_a53
+st2_slot:
+	str	x3, [x7, #8]		/* mpidr */
+	str	x4, [x7, #16]		/* midr */
+	str	x5, [x7, #24]		/* id_aa64mmfr0 */
+	movz	x8, #0xA73
+	cbz	x6, st2_id
+	movz	x8, #0xA53
+st2_id:
+	str	x8, [x7, #32]
+	dsb	sy
+	movz	x8, #0x5453		/* 0x32475453 = "STG2" little endian */
+	movk	x8, #0x3247, lsl #16
+	str	x8, [x7, #0]
+	dsb	sy
+
+st2_park:
+	wfe
+	b	st2_park
+
+/*
  * PSCI CPU_ON target; x0 = whatever the firmware delivers (nominally
  * the launcher's context id).
  *

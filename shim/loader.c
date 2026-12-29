@@ -33,6 +33,52 @@
 #define BOOT_LINE_LENGTH	608
 #define PAGE_16K		0x4000UL
 
+/*
+ * Stage 2: A73/A53 register probe before XNU.
+ *
+ * The wake sequence (PSCI CPU_ON to record the entry, then the stock
+ * Exynos7885 PMUCAL register steps on the fallback path) follows the
+ * pattern studied in tlfares/iOS16-on-A40 loader/loader16.c, commit
+ * 43261be (that repository has no license; only the public hardware
+ * sequence/addresses and the Samsung GPL PMUCAL table were reused, the
+ * code below is written independently for ios-a30s).
+ */
+#define PSCI_CPU_ON		0xC4000003UL
+#define PMU_BASE		0x11C80000UL
+#define PMU_C1_CPU1_CFG		(PMU_BASE + 0x2280UL)	/* A53 witness 0x101 */
+#define PMU_C1_CPU1_ST		(PMU_BASE + 0x2284UL)
+#define PMU_C0_CPU0_CFG		(PMU_BASE + 0x2000UL)	/* A73 0x0 */
+#define PMU_C0_CPU0_ST		(PMU_BASE + 0x2004UL)
+#define PMU_C0_SHORTSTOP	0x10900820UL
+#define PMU_C0_OPTION		(PMU_BASE + 0x2488UL)
+#define STAGE2_DONE		0x32475453ULL		/* "STG2" little endian */
+
+struct stage2_rec {
+	volatile uint64_t done;		/* STAGE2_DONE when complete */
+	volatile uint64_t mpidr;
+	volatile uint64_t midr;
+	volatile uint64_t mmfr0;
+	volatile uint64_t core;		/* 0xA73 or 0xA53 */
+};
+
+_Static_assert(__builtin_offsetof(struct stage2_rec, done) == 0,
+	       "stage2_rec layout");
+_Static_assert(__builtin_offsetof(struct stage2_rec, mpidr) == 8,
+	       "stage2_rec layout");
+_Static_assert(__builtin_offsetof(struct stage2_rec, midr) == 16,
+	       "stage2_rec layout");
+_Static_assert(__builtin_offsetof(struct stage2_rec, mmfr0) == 24,
+	       "stage2_rec layout");
+_Static_assert(__builtin_offsetof(struct stage2_rec, core) == 32,
+	       "stage2_rec layout");
+
+/* Written by stage2_entry (start.S); cleaned to PoC before wake. */
+struct stage2_rec stage2_rec_a73;
+struct stage2_rec stage2_rec_a53;
+
+extern void stage2_entry(void);
+extern char _head[], _end[];
+
 #define FDT_MAGIC		0xD00DFEEDU
 #define FDT_BEGIN_NODE		0x00000001U
 #define FDT_END_NODE		0x00000002U
@@ -250,7 +296,211 @@ static const struct payload *find_payload(uintptr_t dtb, uint64_t *lo,
 	return NULL;
 }
 
-typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
+static inline uint32_t s2_rd32(uintptr_t a)
+{
+	return *(volatile uint32_t *)a;
+}
+
+static inline void s2_wr32(uintptr_t a, uint32_t v)
+{
+	*(volatile uint32_t *)a = v;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void s2_rmw32(uintptr_t a, uint32_t mask, uint32_t val)
+{
+	uint32_t old = s2_rd32(a);
+
+	s2_wr32(a, (old & ~mask) | (val & mask));
+}
+
+static uint64_t s2_smc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	register uint64_t x0 __asm__("x0") = fn;
+	register uint64_t x1 __asm__("x1") = a1;
+	register uint64_t x2 __asm__("x2") = a2;
+	register uint64_t x3 __asm__("x3") = a3;
+
+	__asm__ volatile("smc #0"
+			 : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+			 :
+			 : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+			   "x12", "x13", "x14", "x15", "x16", "x17",
+			   "cc", "memory");
+	return x0;
+}
+
+static uint64_t s2_now(void)
+{
+	uint64_t v;
+
+	__asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(v));
+	return v;
+}
+
+static uint64_t s2_freq(void)
+{
+	uint64_t v;
+
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+	return v;
+}
+
+static int s2_wait_done(volatile struct stage2_rec *r, uint64_t ms)
+{
+	uint64_t end = s2_now() + s2_freq() / 1000 * ms;
+
+	for (;;) {
+		if (r->done == STAGE2_DONE) {
+			__asm__ volatile("dsb sy" ::: "memory");
+			return 1;
+		}
+		if (s2_now() >= end)
+			return r->done == STAGE2_DONE;
+	}
+}
+
+/*
+ * Clean both ranges to the point of coherency and then turn the MMU and
+ * caches off, all in one asm block with no memory writes in between.
+ * Range 1 is the loaded shim (stub, variables, stack); range 2 is the
+ * copied payload/ADT/boot_args.  Doing both in one block guarantees no
+ * store after the clean can be stranded in a cache line that the next
+ * C code (now cacheless) will not see in RAM.
+ */
+static void s2_clean_disable(uintptr_t s1, uintptr_t e1,
+			     uintptr_t s2, uintptr_t e2)
+{
+	__asm__ volatile(
+	    "bic %0, %0, #63\n"
+	    "1: cmp %0, %1\n"
+	    "b.hs 2f\n"
+	    "dc civac, %0\n"
+	    "add %0, %0, #64\n"
+	    "b 1b\n"
+	    "2: bic %2, %2, #63\n"
+	    "3: cmp %2, %3\n"
+	    "b.hs 4f\n"
+	    "dc civac, %2\n"
+	    "add %2, %2, #64\n"
+	    "b 3b\n"
+	    "4: dsb sy\n"
+	    "mrs x16, sctlr_el1\n"
+	    "bic x16, x16, #(1 << 0)\n"		/* MMU off */
+	    "bic x16, x16, #(1 << 2)\n"		/* D-cache off */
+	    "bic x16, x16, #(1 << 12)\n"	/* I-cache off */
+	    "msr sctlr_el1, x16\n"
+	    "dsb sy\n"
+	    "tlbi vmalle1\n"
+	    "ic iallu\n"
+	    "dsb sy\n"
+	    "isb\n"
+	    : "+r"(s1), "+r"(e1), "+r"(s2), "+r"(e2)
+	    :
+	    : "x16", "cc", "memory");
+}
+
+static void s2_log(const char *tag, const char *msg)
+{
+	con_str(tag, msg);
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static char *s2_put(char *d, const char *s)
+{
+	while (*s)
+		*d++ = *s++;
+	return d;
+}
+
+static char *s2_hex(char *d, uint64_t v, int digits)
+{
+	static const char hex[] = "0123456789ABCDEF";
+
+	for (int i = digits - 1; i >= 0; i--)
+		*d++ = hex[(v >> (4 * i)) & 0xf];
+	return d;
+}
+
+static void s2_show_cpu(const char *tag, volatile struct stage2_rec *r)
+{
+	char buf[64], *p;
+
+	p = s2_put(buf, "MIDR=");
+	p = s2_hex(p, r->midr, 8);
+	p = s2_put(p, " MPIDR=");
+	p = s2_hex(p, r->mpidr, 8);
+	*p = 0;
+	con_str(tag, buf);
+
+	p = s2_put(buf, "MMFR0=");
+	p = s2_hex(p, r->mmfr0, 16);
+	p = s2_put(p, " TG16=");
+	p = s2_hex(p, (r->mmfr0 >> 20) & 0xf, 1);
+	*p = 0;
+	con_str(tag, buf);
+}
+
+/*
+ * Wake one core: PSCI CPU_ON records the entry point; if the core does
+ * not reach the stub, run the stock Exynos7885 PMUCAL on-sequence.
+ * Every PMU access is logged before it executes so a hang points at the
+ * exact step on the framebuffer.
+ */
+static int s2_start_core(const char *tag, uint64_t mpidr, uint64_t entry_pa,
+			 volatile struct stage2_rec *rec, uintptr_t cfg,
+			 uintptr_t st, uintptr_t shortstop, uintptr_t seqopt)
+{
+	uint64_t r;
+	uint32_t cv, sv;
+	int alive;
+
+	s2_log(tag, "PSCI CPU_ON");
+	r = s2_smc(PSCI_CPU_ON, mpidr, entry_pa, 0);
+	con_hex2(tag, "ret=", (uint32_t)r, "hi=", (uint32_t)(r >> 32));
+	__asm__ volatile("dsb sy" ::: "memory");
+	if (s2_wait_done(rec, 200)) {
+		s2_log(tag, "alive via PSCI");
+		return 1;
+	}
+
+	s2_log(tag, "PMU read CFG/ST");
+	cv = s2_rd32(cfg);
+	sv = s2_rd32(st);
+	con_hex2(tag, "cfg=", cv, "st=", sv);
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	if (shortstop) {
+		s2_log(tag, "SHORTSTOP=FFFFFFFF");
+		s2_wr32(shortstop, 0xFFFFFFFFU);
+		s2_log(tag, "SEQOPT |= bit4");
+		s2_rmw32(seqopt, 1U << 4, 1U << 4);
+		s2_log(tag, "SEQOPT &= ~bit0");
+		s2_rmw32(seqopt, 1U << 0, 0);
+		s2_log(tag, "CFG |= 0xF");
+		s2_rmw32(cfg, 0xFU, 0xFU);
+	} else {
+		s2_log(tag, "CFG |= 0xF");
+		s2_wr32(cfg, cv | 0xFU);
+	}
+
+	s2_log(tag, "poll alive");
+	alive = s2_wait_done(rec, 2000);
+	if (alive) {
+		/* Do not touch PMC again once the core has proven alive:
+		 * P1.5c saw PMC reads abort after a manual wake. */
+		s2_log(tag, "alive via PMU");
+		return 1;
+	}
+
+	s2_log(tag, "PMU read CFG/ST");
+	cv = s2_rd32(cfg);
+	sv = s2_rd32(st);
+	con_hex2(tag, "cfg=", cv, "st=", sv);
+	__asm__ volatile("dsb sy" ::: "memory");
+	s2_log(tag, "NOT alive");
+	return 0;
+}
 
 const char *loader_boot(uint64_t dtb)
 {
@@ -265,14 +515,6 @@ const char *loader_boot(uint64_t dtb)
 
 	uint64_t pa_of_va_base = p->phys_base - p->virt_base; /* pa = va + this */
 
-	con_hex("PHYS base", p->phys_base);
-	con_hex("PHYS size", p->mem_size);
-	con_hex("VIRT base", p->virt_base);
-	con_hex("ENTRY va", p->entry_va);
-	con_hex2("ADT", "off=", (uint32_t)p->adt_off, "size=",
-		 (uint32_t)p->adt_size);
-	con_hex2("SEGS", "n=", p->nsegs, 0, 0);
-
 	/* The payload must not overlap where the kernel goes. */
 	if (rd_end > p->phys_base && rd_start < p->phys_base + p->mem_size)
 		return "ramdisk overlaps kernel memory";
@@ -286,7 +528,6 @@ const char *loader_boot(uint64_t dtb)
 			zero64(dst + ((s->file_size + 7) & ~7UL),
 			       s->vmsize - ((s->file_size + 7) & ~7UL));
 	}
-	con_hex("SEGS end", p->kernel_end + pa_of_va_base);
 
 	/* ADT, then boot_args, behind the kernel; everything below
 	 * topOfKernelData is ours. */
@@ -316,45 +557,64 @@ const char *loader_boot(uint64_t dtb)
 	for (int i = 0; i < BOOT_LINE_LENGTH; i++)
 		ba->CommandLine[i] = p->cmdline[i];
 	ba->memSizeActual = p->mem_size;
-	con_hex("BOOTARG pa", ba_pa);
-	con_hex("BOOTARG top", top);
 
-	uintptr_t entry_pa = p->entry_va + pa_of_va_base;
+	/* Stage 2: no XNU jump yet (MEM_SIZE/reserved layout still pending).
+	 * Probe the A73's 16K granule support and print the A53 witness. */
+	stage2_rec_a73.done = 0;
+	stage2_rec_a73.mpidr = 0;
+	stage2_rec_a73.midr = 0;
+	stage2_rec_a73.mmfr0 = 0;
+	stage2_rec_a73.core = 0;
+	stage2_rec_a53.done = 0;
+	stage2_rec_a53.mpidr = 0;
+	stage2_rec_a53.midr = 0;
+	stage2_rec_a53.mmfr0 = 0;
+	stage2_rec_a53.core = 0;
 
-	con_hex("JUMP pa", entry_pa);
-	con_str("XNU", "jumping (fbcon clears screen)");
+	uintptr_t shim_entry = (uintptr_t)&stage2_entry;
+	uintptr_t phys_base = p->phys_base;
 
-	/* P2.5 root cause, reproduced in QEMU (--sboot-state): SBOOT can enter
-	 * this shim with the MMU still on (stale tables) and/or caches running.
-	 * The XNU head builds its own page tables assuming a virgin core and
-	 * otherwise dies in a prefetch-abort loop on its own head code (FAR =
-	 * kernel head, QEMU qsboot run). Hand the core over in the state the
-	 * head expects:
-	 *   1. dc civac over everything this loader wrote (the one
-	 *      cache-coherence hazard QEMU's TCG cannot model);
-	 *   2. MMU + D/I caches off, TLB empty, I-cache invalidated. */
-	{
-		unsigned long a = (unsigned long)p->phys_base, end = (unsigned long)top;
+	/* Flush everything the secondary stub/XNU may read to the point of
+	 * coherency, then turn MMU and caches off on the boot core before
+	 * releasing either core.  Draw only after the caches are off so
+	 * the log lines cannot sit in a stale D-cache; all later accesses
+	 * are cacheless, so the A73 reads the cleaned stub/variables. */
+	s2_clean_disable((uintptr_t)&_head, (uintptr_t)&_end,
+			 phys_base, top);
 
-		while (a < end) {
-			__asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
-			a += 64;
-		}
+	con_clear(DARK);
+	con_str("STAGE2", "A73 16K granule probe");
+	con_hex("ENTRY", shim_entry);
+	con_hex("PHYSBASE", phys_base);
+	con_hex("BOOTTOP", top);
+	s2_log("CACHE", "clean PoC, MMU D/I off");
+
+	int a53_alive = s2_start_core("A53", 0x101UL, shim_entry,
+				      &stage2_rec_a53, PMU_C1_CPU1_CFG,
+				      PMU_C1_CPU1_ST, 0, 0);
+	if (a53_alive)
+		s2_show_cpu("A53", &stage2_rec_a53);
+	else
+		s2_log("A53", "NO REGISTER RECORD");
+
+	int a73_alive = s2_start_core("A73", 0UL, shim_entry,
+				      &stage2_rec_a73, PMU_C0_CPU0_CFG,
+				      PMU_C0_CPU0_ST, PMU_C0_SHORTSTOP,
+				      PMU_C0_OPTION);
+	if (a73_alive)
+		s2_show_cpu("A73", &stage2_rec_a73);
+	else
+		s2_log("A73", "NO REGISTER RECORD");
+
+	if (a53_alive && a73_alive &&
+	    ((stage2_rec_a73.mmfr0 >> 20) & 0xf) == 1) {
+		band_set(0, GREEN);
+		con_str("STAGE2", "PASS A73 TG16=1");
+	} else {
+		band_set(0, RED);
+		con_str("STAGE2", "FAIL see values above");
 	}
-	__asm__ volatile(
-	    "dsb sy				\n"
-	    "mrs x16, sctlr_el1			\n"
-	    "bic x16, x16, #(1 << 0)		\n"	/* MMU off */
-	    "bic x16, x16, #(1 << 2)		\n"	/* D-cache off */
-	    "bic x16, x16, #(1 << 12)		\n"	/* I-cache off */
-	    "msr sctlr_el1, x16			\n"
-	    "dsb sy				\n"
-	    "tlbi vmalle1			\n"
-	    "ic iallu				\n"
-	    "dsb sy				\n"
-	    "isb				\n"
-	    "mov x0, %[ba]			\n"
-	    "br %[entry]			\n"
-	    :: [ba] "r"(ba_pa), [entry] "r"(entry_pa) : "memory", "x0", "x16");
-	return "xnu returned";
+	con_str("DONE", "halt; hold power to restart");
+	for (;;)
+		__asm__ volatile("wfe");
 }
