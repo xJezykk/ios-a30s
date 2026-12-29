@@ -129,7 +129,7 @@ jobs:
 
       - name: Install dependencies and select Xcode
         run: |
-          brew install jq gum bash cmake ninja llvm
+          brew install jq gum bash cmake ninja llvm lld
           # build.sh checks xcodes, while Xcode is preinstalled on macos-15.
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
@@ -274,7 +274,7 @@ jobs:
       - name: Build A30s shim image with the 16K payload
         run: |
           set -euo pipefail
-          export PATH="$(brew --prefix llvm)/bin:$PATH"
+          export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
           mkdir -p out/stage3
           python3 tools/mkadt-a30s.py out/stage3/a30s.adt
           python3 tools/mkpayload.py \
