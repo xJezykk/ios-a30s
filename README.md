@@ -46,16 +46,18 @@ Build the Android boot image with the shim as described in
 
 ## Root image and first-boot fixer
 
-The A40 root workflow is ported to A30s names:
+The A40 root workflow is ported to A30s names. The current diagnostic root
+image uses the alternate iPhone X iOS 16.7.15 (20H380) IPSW; this is a
+userland test, while the project's original baseline is 16.7.16:
 
-1. Download the three iPhone X 16.7.16 (20H392) DMGs from Apple's IPSW
-   (`087-86698-044.dmg` = OS, `087-86593-047.dmg` = SystemOS cryptex,
-   `087-86715-047.dmg` = AppOS cryptex) with `tools/remotezip.py`:
+1. Download the three matching DMGs from Apple's iPhone X 16.7.15 (20H380)
+   IPSW (`087-86698-041.dmg` = OS, `087-86593-044.dmg` = SystemOS cryptex,
+   `087-86715-044.dmg` = AppOS cryptex) with `tools/remotezip.py`:
 
    ```bash
-   IPSW=https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/1158E502-D76D-4226-AA06-ED5E30CD1111/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw
+   IPSW=https://updates.cdn-apple.com/2025FallFCS/fullrestores/047-95808/6C93B138-CA05-438D-BBFC-7B024409B5E6/iPhone10,3,iPhone10,6_16.7.15_20H380_Restore.ipsw
    mkdir ipsw
-   for f in 087-86698-044.dmg 087-86593-047.dmg 087-86715-047.dmg; do
+   for f in 087-86698-041.dmg 087-86593-044.dmg 087-86715-044.dmg; do
      python3 tools/remotezip.py "$IPSW" "$f" ipsw
    done
    ```
@@ -65,8 +67,8 @@ The A40 root workflow is ported to A30s names:
    `fixer/a30sfix.c`) is installed into the image:
 
    ```bash
-   python3 tools/mkroot.py ipsw/087-86698-044.dmg ipsw/087-86593-047.dmg \
-     ipsw/087-86715-047.dmg root.img 16
+   python3 tools/mkroot.py ipsw/087-86698-041.dmg ipsw/087-86593-044.dmg \
+     ipsw/087-86715-044.dmg root.img 16
    ```
 
 3. After an explicitly approved hardware test and with a verified backup:

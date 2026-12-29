@@ -65,8 +65,10 @@ separate `emmcroot0`/`emmcw` device:
 ## Root image and first-boot fixer
 
 `tools/mkroot.py` (macOS 13+, `hdiutil`/`newfs_hfs`) builds a case-sensitive
-journaled HFS+ raw image from the three iPhone X 16.7.16 DMGs (OS, SystemOS
-cryptex, AppOS cryptex). Because it runs without root, owners/modes are
+journaled HFS+ raw image from one matching IPSW's OS, SystemOS cryptex, and
+AppOS cryptex DMGs. The current diagnostic workflow targets iPhone X iOS
+16.7.15 (20H380), as an alternative to the previously inspected 16.7.16
+(20H392) image. Because the builder runs without root, owners/modes are
 recorded in `/a30sfix.manifest` and `fixer/launchd.a30sfix` (built from
 `fixer/a30sfix.c`) is installed as `/usr/appleinternal/sbin/launchd.a30sfix`.
 
@@ -92,9 +94,9 @@ yet been compiled by the CI XNU build or tested on the A30s phone.
 1. Let the `xnu` GitHub Actions workflow compile the patched kernel and
    confirm `a30s_blk.c`/`sweet_ufs.c` link, the LSE scan passes, and the
    artifact hash is recorded.
-2. Build the HFS+ root image from the iPhone X 16.7.16 DMGs with
-   `tools/mkroot.py`; verify the image and keep the original boot/userdata
-   backup.
+2. Build the alternate HFS+ root image from the complete iPhone X 16.7.15
+   (20H380) DMG set with `tools/mkroot.py`; verify the image and keep the
+   original boot/userdata backup.
 3. Do not flash any image to the phone without separate explicit approval.
    Writing the root image to `/dev/block/mmcblk0p32` erases Android userdata;
    the boot partition write and restore path must be verified first.

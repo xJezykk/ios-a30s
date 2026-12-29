@@ -91,13 +91,13 @@ jobs:
           fi
           zstd --version
 
-      - name: Download iPhone X 16.7.16 DMGs
+      - name: Download iPhone X 16.7.15 DMGs
         shell: bash
         run: |
           set -euo pipefail
-          IPSW='https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/1158E502-D76D-4226-AA06-ED5E30CD1111/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw'
+          IPSW='https://updates.cdn-apple.com/2025FallFCS/fullrestores/047-95808/6C93B138-CA05-438D-BBFC-7B024409B5E6/iPhone10,3,iPhone10,6_16.7.15_20H380_Restore.ipsw'
           mkdir -p ipsw
-          for f in 087-86698-044.dmg 087-86593-047.dmg 087-86715-047.dmg; do
+          for f in 087-86698-041.dmg 087-86593-044.dmg 087-86715-044.dmg; do
             python3 tools/remotezip.py "$IPSW" "$f" ipsw
             test -s "ipsw/$f"
           done
@@ -111,9 +111,9 @@ jobs:
           test -x "$(command -v hdiutil)"
           test -x "$(command -v newfs_hfs)"
           python3 tools/mkroot.py \
-            ipsw/087-86698-044.dmg \
-            ipsw/087-86593-047.dmg \
-            ipsw/087-86715-047.dmg \
+            ipsw/087-86698-041.dmg \
+            ipsw/087-86593-044.dmg \
+            ipsw/087-86715-044.dmg \
             root.img 16
           test -s root.img
           ls -lh root.img
@@ -133,7 +133,7 @@ jobs:
       - name: Upload root.img.zst
         uses: actions/upload-artifact@v4
         with:
-          name: a30s-root-img-${{ github.sha }}
+          name: a30s-root-img-16.7.15-${{ github.sha }}
           path: root.img.zst
           if-no-files-found: error
           retention-days: 7

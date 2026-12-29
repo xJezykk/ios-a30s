@@ -865,11 +865,13 @@ rd=md0 ignition_level=1 wdt=-1` style; console = sweetfbcon on fb.
   IOKit handoff hunk is gone. Patch 0086's opt-in `emmcprobe=1` read-only
   register snapshot remains separately.
 - Root tooling was ported from A40: `tools/mkroot.py` builds the HFS+ image
-  from the three iPhone X 16.7.16 DMGs on macOS, records `/a30sfix.manifest`,
-  and installs `fixer/launchd.a30sfix` from `fixer/a30sfix.c` at
-  `/usr/appleinternal/sbin/launchd.a30sfix`. The fixer boot adds
-  `launchdsuffix=a30sfix`; after it applies the manifest and halts, the normal
-  boot uses `rd=ufsroot0 ufsroot=userdata ufsrw=1 rootrw=1 ... cpus=1`.
+  from a matching IPSW DMG set on macOS, records `/a30sfix.manifest`, and
+  installs `fixer/launchd.a30sfix` from `fixer/a30sfix.c` at
+  `/usr/appleinternal/sbin/launchd.a30sfix`. The diagnostic root workflow now
+  targets iPhone X 16.7.15 (20H380), while the original project baseline was
+  16.7.16 (20H392). The fixer boot adds `launchdsuffix=a30sfix`; after it
+  applies the manifest and halts, the normal boot uses
+  `rd=ufsroot0 ufsroot=userdata ufsrw=1 rootrw=1 ... cpus=1`.
 - Local checks: both rewritten patches apply cleanly on the pinned XNU tree
   after upstream 0001-0081 and local 0082-0087; `tools/validate-repo.py` and
   `tools/test_emmc_adt.py` cover the repository/patch/tooling invariants (see
