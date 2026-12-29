@@ -16,6 +16,10 @@ SECTIONS
 	. = ALIGN(4096);
 	_sec_stacks = .;
 	. += 16 * 0x1000;	/* mpidr-slot indexing reaches slot 15 */
+	. = ALIGN(0x4000);
+	_xnu_boot_stack = .;
+	. += 0x10000;
+	_xnu_boot_stack_top = .;
 	. = ALIGN(16);
 	/* embedded-payload info block; build.sh patches it after the
 	 * payload is appended (magic/flags/off/size). Unpatched (probe

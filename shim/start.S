@@ -81,13 +81,13 @@ el1_entry:
 	b	4b
 
 /*
- * Stage 2 A73/A53 probe entry.
+ * Stage 2 probe and stage 3 XNU handoff entry.
  *
  * PSCI CPU_ON records this physical entry point and the Exynos-PMUCAL
  * write powers the core; the core arrives here MMU/caches off in the
- * Stage 2 design.  It records MIDR_EL1, MPIDR_EL1 and ID_AA64MMFR0_EL1
- * into a slot chosen by MPIDR.Aff1 (0 = A73, 1 = A53 witness) and parks
- * in WFE.  The boot A53 prints the records on the framebuffer.
+ * Stage 2 design. It records MIDR_EL1, MPIDR_EL1 and ID_AA64MMFR0_EL1.
+ * The cluster-0 A73 waits here until the boot A53 publishes the validated
+ * XNU entry; any A53 probe core remains parked.
  *
  * Wake-sequence concept (PSCI CPU_ON entry + Exynos-PMU power-on) was
  * studied in tlfares/iOS16-on-A40 loader/loader16.c (unlicensed
@@ -95,6 +95,8 @@ el1_entry:
  * ios-a30s and uses only public ARM system registers.
  */
 	.globl	stage2_entry
+	.extern	stage3_xnu_launch
+	.extern	_xnu_boot_stack_top
 stage2_entry:
 	msr	daifset, #0xf
 	mrs	x9, CurrentEL
@@ -157,6 +159,26 @@ st2_id:
 	movk	x8, #0x3247, lsl #16
 	str	x8, [x7, #0]
 	dsb	sy
+
+	/* Only the cluster-0 A73 may take the XNU handoff. */
+	cbnz	x6, st2_park
+st2_a73_wait:
+	adrp	x9, stage3_xnu_launch
+	add	x9, x9, :lo12:stage3_xnu_launch
+	ldr	x10, [x9]
+	cbz	x10, 1f
+	ldr	x0, [x9, #16]		/* boot_args physical address */
+	ldr	x1, [x9, #8]		/* XNU entry physical address */
+	adrp	x2, _xnu_boot_stack_top
+	add	x2, x2, :lo12:_xnu_boot_stack_top
+	mov	sp, x2
+	dsb	sy
+	ic	iallu
+	dsb	sy
+	isb
+	br	x1
+1:	wfe
+	b	st2_a73_wait
 
 st2_park:
 	wfe

@@ -9,12 +9,20 @@ on:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
       - "tools/check-arm64-lse.py"
+      - "shim/**"
+      - "tools/mkadt-a30s.py"
+      - "tools/mkpayload.py"
+      - "tools/tests/test_mkadt_a30s.py"
   push:
-    branches: [main]
+    branches: [main, a73-16k]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
       - "tools/check-arm64-lse.py"
+      - "shim/**"
+      - "tools/mkadt-a30s.py"
+      - "tools/mkpayload.py"
+      - "tools/tests/test_mkadt_a30s.py"
 
 concurrency:
   group: xnu-${{ github.ref }}
@@ -47,6 +55,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Validate A30s stage-3 handoff inputs
+        run: python3 -m unittest discover -s tools/tests -p test_mkadt_a30s.py -v
+
       - name: Fetch pinned build script and upstream patch series
         run: |
           set -euo pipefail
@@ -57,8 +68,33 @@ jobs:
           git -C sweet fetch -q --depth 1 "$SWEET_REPO" "$SWEET_SHA"
           git -C sweet checkout -q FETCH_HEAD
           cp sweet/xnu/patches/* xnu/patches/
-          cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
-          test -f dxb/patches/0084-a30s-4k-user-va.patch
+          python3 - <<'PY'
+          import shutil
+          from pathlib import Path
+          source = Path("xnu/patches")
+          target = Path("dxb/patches")
+          excluded = {
+              "0083-a30s-4k-pages.patch",
+              "0084-a30s-4k-user-va.patch",
+              "0094-a30s-physmap-page-granular.patch",
+              "0096-a30s-reserve-fb-alias-va.patch",
+          }
+          for path in sorted(source.iterdir()):
+              if path.is_file() and path.suffix in {".patch", ".sh"} and path.name not in excluded:
+                  shutil.copy2(path, target / path.name)
+          for name in excluded:
+              if (target / name).exists():
+                  raise SystemExit(f"excluded patch was copied: {name}")
+          for name in (
+              "0082-a30s-gicv2-interrupts.patch",
+              "0092-a30s-cpu-match.patch",
+              "0093-a30s-gicv2-self-sgi.patch",
+              "0098-a30s-a73-16k-no-lse.patch",
+          ):
+              if not (target / name).is_file():
+                  raise SystemExit(f"required patch missing: {name}")
+          print("prepared patch series without 0083, 0084, 0094, 0096")
+          PY
 
           # Pinned wrapper currently resolves XNU through a live release
           # manifest. Make its existing overrideable assignment honor the
@@ -77,23 +113,23 @@ jobs:
 
           # libfirehose_kernel is a separate Xcode build. Build only its arm64
           # slice; it is kernel code, so make the compile freestanding to use
-          # XNU's C11 atomic definitions, and target the lowest common CPU core.
+          # XNU's C11 atomic definitions, and target the A73 kernel CPU.
           python3 - <<'PY'
           from pathlib import Path
           p = Path("dxb/build.sh")
           s = p.read_text()
           old = 'ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"'
-          new = 'ARCHS="arm64" VALID_ARCHS="arm64" OTHER_CFLAGS="-I${WORK_DIR}/xnu/EXTERNAL_HEADERS -I${WORK_DIR}/xnu/bsd -ffreestanding -mcpu=cortex-a53+crypto"'
+          new = 'ARCHS="arm64" VALID_ARCHS="arm64" OTHER_CFLAGS="-I${WORK_DIR}/xnu/EXTERNAL_HEADERS -I${WORK_DIR}/xnu/bsd -ffreestanding -mcpu=cortex-a73+crypto"'
           if s.count(old) != 1:
               raise SystemExit("pinned build.sh libfirehose target changed; refusing an unverified edit")
           p.write_text(s.replace(old, new))
           PY
-          grep -F 'ARCHS="arm64" VALID_ARCHS="arm64" OTHER_CFLAGS="-I${WORK_DIR}/xnu/EXTERNAL_HEADERS -I${WORK_DIR}/xnu/bsd -ffreestanding -mcpu=cortex-a53+crypto"' dxb/build.sh
+          grep -F 'ARCHS="arm64" VALID_ARCHS="arm64" OTHER_CFLAGS="-I${WORK_DIR}/xnu/EXTERNAL_HEADERS -I${WORK_DIR}/xnu/bsd -ffreestanding -mcpu=cortex-a73+crypto"' dxb/build.sh
           ls dxb/patches | wc -l
 
       - name: Install dependencies and select Xcode
         run: |
-          brew install jq gum bash cmake ninja
+          brew install jq gum bash cmake ninja llvm
           # build.sh checks xcodes, while Xcode is preinstalled on macos-15.
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
@@ -124,10 +160,10 @@ jobs:
           # Check the selected Xcode driver's effective target and atomic codegen,
           # not just the presence of a target flag in the build command line.
           clang=$(xcrun --find clang)
-          driver_args=$("$clang" -target arm64-apple-macos14.0 -mcpu=cortex-a53+crypto -### -c -x c /dev/null 2>&1)
-          printf '%s\n' "$driver_args" | grep -F '"-target-cpu" "cortex-a53"'
+          driver_args=$("$clang" -target arm64-apple-macos14.0 -mcpu=cortex-a73+crypto -### -c -x c /dev/null 2>&1)
+          printf '%s\n' "$driver_args" | grep -F '"-target-cpu" "cortex-a73"'
           if printf '%s\n' "$driver_args" | grep -F '"-target-feature" "+lse"'; then
-            echo 'Xcode clang enables LSE for the Cortex-A53 target' >&2
+            echo 'Xcode clang enables LSE for the Cortex-A73 target' >&2
             exit 1
           fi
           cat > atomic-target-check.c <<'EOF'
@@ -137,7 +173,7 @@ jobs:
           }
           EOF
           "$clang" -target arm64-apple-macos14.0 -DKERNEL=1 -ffreestanding \
-            -I dxb/xnu/EXTERNAL_HEADERS -I dxb/xnu/bsd -mcpu=cortex-a53+crypto \
+            -I dxb/xnu/EXTERNAL_HEADERS -I dxb/xnu/bsd -mcpu=cortex-a73+crypto \
             -O2 -S -o atomic-target-check.s atomic-target-check.c
           python3 - <<'PY'
           import re
@@ -149,19 +185,29 @@ jobs:
               if match and lse.fullmatch(match.group(1)):
                   found.append((match.group(1), line.strip()))
           if found:
-              raise SystemExit("Cortex-A53 atomic smoke test emitted LSE: " + repr(found))
-          print("verified Xcode Cortex-A53 atomic codegen contains no LSE instructions")
+              raise SystemExit("Cortex-A73 atomic smoke test emitted LSE: " + repr(found))
+          print("verified Xcode Cortex-A73 atomic codegen contains no LSE instructions")
           PY
-          grep -F 'MACHINE_FLAGS_ARM64_SWEET = -DARM64_BOARD_CONFIG_SWEET' dxb/xnu/makedefs/MakeInc.def
-          grep -F 'LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY -DSWEET_4K_USERVA=1 -mcpu=cortex-a53+crypto' dxb/xnu/makedefs/MakeInc.def
-          grep -F '&& !defined(SWEET_4K_USERVA)' dxb/xnu/osfmk/mach/arm/vm_param.h
+          grep -F 'MACHINE_FLAGS_ARM64_SWEET = -DARM64_BOARD_CONFIG_SWEET                -mcpu=cortex-a73+crypto' dxb/xnu/makedefs/MakeInc.def
+          grep -F '#define __ARM_16K_PG__            1' dxb/xnu/pexpert/pexpert/arm64/SWEET.h
           grep -F 'kernelContent' dxb/xnu/iokit/IOKit/IORPC.h
           grep -F '!rpc.kernelContent' dxb/xnu/iokit/Kernel/IOUserServer.cpp
-          if grep -E '^[[:space:]]*#define[[:space:]]+__ARM_PAN_AVAILABLE__([[:space:]]|$)' dxb/xnu/pexpert/pexpert/arm64/SWEET.h; then
-            echo 'Patch 0084 did not remove the SWEET PAN feature declaration' >&2
+          if grep -F '__ARM_PAN_AVAILABLE__' dxb/xnu/pexpert/pexpert/arm64/SWEET.h; then
+            echo 'A73 does not provide PAN; refusing a kernel that enables it' >&2
             exit 1
           fi
-          if grep -E 'MACHINE_FLAGS_ARM64_SWEET.*(armv8\.[1-9]|\+lse)' dxb/xnu/makedefs/MakeInc.def; then
+          if grep -R -F 'SWEET_4K_USERVA' dxb/xnu/makedefs/MakeInc.def dxb/xnu/osfmk/mach/arm/vm_param.h dxb/xnu/osfmk/arm; then
+            echo 'A 4K-user-VA patch was applied to the 16K build' >&2
+            exit 1
+          fi
+          grep -F "'IONameMatch'     = 'arm,cortex-a73';" dxb/xnu/iokit/KernelConfigTables.cpp
+          grep -F '(topology->boot_cpu->phys_id & 0xff) != 0' dxb/xnu/iokit/Kernel/arm/SweetCPU.cpp
+          grep -E 'GICD_SGIR_FILTER_SELF[[:space:]]+\(2U << 24\)' dxb/xnu/pexpert/pexpert/arm64/SWEET.h
+          if grep -E 'casa[[:space:]]|caspa?[[:space:]]|swp[a-z]*[[:space:]]' dxb/xnu/osfmk/arm/commpage/commpage_asm.s; then
+            echo 'A73 commpage still contains an LSE atomic instruction' >&2
+            exit 1
+          fi
+          if grep -E 'MACHINE_FLAGS_ARM64_SWEET.*(armv8\.[1-9]|\+lse|cortex-a53)' dxb/xnu/makedefs/MakeInc.def; then
             echo 'Unexpected SWEET target enables ARMv8.1+ or LSE' >&2
             exit 1
           fi
@@ -199,13 +245,13 @@ jobs:
           if not commands:
               raise SystemExit("no verbose SWEET clang compile commands found in build log")
           bad = [(selector, args) for selector, args, arch_pos, selector_pos in commands
-                 if selector != "-mcpu=cortex-a53+crypto"
+                 if selector != "-mcpu=cortex-a73+crypto"
                  or any("+lse" in arg.lower() for arg in args)
                  or not arch_pos or not selector_pos or selector_pos[-1] < arch_pos[-1]]
           if bad:
               for selector, args in bad[:10]:
                   print("unexpected compiler target:", selector, " ".join(args))
-              raise SystemExit("SWEET compiler command does not apply the Cortex-A53 target after -arch or enables LSE")
+              raise SystemExit("SWEET compiler command does not apply the Cortex-A73 target after -arch or enables LSE")
           if len(firehose_commands) != 1:
               raise SystemExit(f"expected one arm64 firehose_buffer.c compile, found {len(firehose_commands)}")
           firehose = firehose_commands[0]
@@ -217,14 +263,28 @@ jobs:
           if (not re.fullmatch(r"arm64-apple-macos[0-9.]+", target) or not target_cpu
                   or not xnu_std_headers or not xnu_bsd_headers
                   or "-ffreestanding" not in firehose
-                  or firehose[target_cpu[-1]] != "-mcpu=cortex-a53+crypto"
+                  or firehose[target_cpu[-1]] != "-mcpu=cortex-a73+crypto"
                   or target_cpu[-1] < target_pos
                   or any("+lse" in arg.lower() for arg in firehose)):
-              raise SystemExit("libfirehose arm64 compile is not constrained to Cortex-A53")
-          print(f"verified {len(commands)} SWEET commands apply Cortex-A53 after -arch")
-          print("verified libfirehose arm64 compile is freestanding and targets Cortex-A53")
+              raise SystemExit("libfirehose arm64 compile is not constrained to Cortex-A73")
+          print(f"verified {len(commands)} SWEET commands apply Cortex-A73 after -arch")
+          print("verified libfirehose arm64 compile is freestanding and targets Cortex-A73")
           PY
           test -s dxb/fakeroot/System/Library/Kernels/kernel.development.sweet
+
+      - name: Build A30s shim image with the 16K payload
+        run: |
+          set -euo pipefail
+          export PATH="$(brew --prefix llvm)/bin:$PATH"
+          mkdir -p out/stage3
+          python3 tools/mkadt-a30s.py out/stage3/a30s.adt
+          python3 tools/mkpayload.py \
+            dxb/fakeroot/System/Library/Kernels/kernel.development.sweet \
+            out/stage3/a30s.adt out/stage3/payload.bin \
+            --cmdline 'debug=0xc serial=3 -noprogress cpus=1 keepsyms=1 rd=ufsroot0 ufsroot=userdata ufsrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 sweetusb=0 sweetbattery=0 sweetkeys=0 sweettouch=0 sweetfb_hz=30'
+          COMPILE_ONLY=1 bash shim/build.sh "$GITHUB_WORKSPACE/out/stage3/payload.bin"
+          cp shim/out/Image-payload out/stage3/a30s-shim-image
+          shasum -a 256 out/stage3/a30s-shim-image > out/stage3/SHA256SUMS
 
       - name: Check kernel executable sections for LSE instructions
         id: lse_scan
@@ -310,9 +370,13 @@ jobs:
           kernel_config=${KERNEL_CONFIG}
           arch_config=${ARCH_CONFIG}
           machine_config=${MACHINE_CONFIG}
-          applied_a30s_patch=0084-a30s-4k-user-va.patch
+          applied_a30s_patches=0082,0085-0093,0095,0097,0098
+          excluded_a30s_patches=0083,0084,0094,0096
           applied_xcode16_iig_patch=0090-xcode16-iig-kernelContent.patch
-          verified_sweet_arch_flags=-mcpu=cortex-a53+crypto
+          verified_sweet_arch_flags=-mcpu=cortex-a73+crypto
+          verified_page_granule=16K
+          verified_boot_cpu=cluster0-cortex-a73-mpidr0
+          shim_payload_image=out/stage3/a30s-shim-image
           EOF
 
       - name: Upload XNU build log

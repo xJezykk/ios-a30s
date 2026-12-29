@@ -187,8 +187,19 @@ live A30s snapshot (`CTRL=0x10`, `PWREN=1`, `CLKDIV=1`, `CLKENA=1`,
 `CTYPE=0x10000`, `STATUS=0x8906`, `HCON=0x08E42541`,
 `VERID=0x5342270A`, `CLKSEL(0xa8)=0x03040002`) is consistent with that
 assumption but does not itself prove a successful XNU block read or root
-mount. This port remains on 4 KiB pages/Cortex-A53 first; 16 KiB/A73 and the
-remaining iPhone X userspace bring-up (GPU, Wi-Fi, audio, sensors, etc.) are
-outside this change. Do not treat userdata as a safe write target or claim a
-bootable iOS root until the CI build and an explicitly approved hardware test
-succeed.
+mount. Stage 3 builds XNU for 16 KiB pages and a Cortex-A73, then transfers
+control from the shim's S-Boot A53 to the single cluster-0 A73 only after its
+MIDR, MPIDR, and `TGran16` probe pass. The generated ADT describes that CPU as
+MPIDR 0/cluster 0; GICv2 self-SGI delivery uses the corrected
+`TargetListFilter=0b10` encoding and is independent of the Aff1 cluster number.
+XNU RAM plus its 1 MiB panic log stop at `0xE0000000`, before the stock
+`0xE0000000-0xE0D00000` reserved band. This handoff and 16 KiB operation still
+require an explicitly approved hardware test; this change does not flash the
+device. Do not treat userdata as a safe write target or claim a bootable iOS
+root until the full storage path is verified.
+
+The CI artifact contains the raw shim image with the XNU payload at
+`out/stage3/a30s-shim-image`; it is not an Android `boot.img`. To package
+device-specific images locally with a boot-backup header, run
+`tools/build-a30s-boot.sh <kernel.development.sweet> <boot-backup.img> boot-out`.
+That writes `boot-out/boot-normal.img` and `boot-out/boot-fixer.img`.

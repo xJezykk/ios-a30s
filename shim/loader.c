@@ -34,7 +34,7 @@
 #define PAGE_16K		0x4000UL
 
 /*
- * Stage 2: A73/A53 register probe before XNU.
+ * Stage 3: probe and hand XNU to the 16K-capable A73 in cluster 0.
  *
  * The wake sequence (PSCI CPU_ON to record the entry, then the stock
  * Exynos7885 PMUCAL register steps on the fallback path) follows the
@@ -75,6 +75,14 @@ _Static_assert(__builtin_offsetof(struct stage2_rec, core) == 32,
 /* Written by stage2_entry (start.S); cleaned to PoC before wake. */
 struct stage2_rec stage2_rec_a73;
 struct stage2_rec stage2_rec_a53;
+
+struct stage3_launch {
+	volatile uint64_t ready;
+	volatile uint64_t entry_pa;
+	volatile uint64_t boot_args_pa;
+};
+
+struct stage3_launch stage3_xnu_launch;
 
 extern void stage2_entry(void);
 extern char _head[], _end[];
@@ -513,7 +521,27 @@ const char *loader_boot(uint64_t dtb)
 	if (p->version != 1 || (p->adt_off & 7) || (rd_start & 7))
 		return "bad payload header";
 
-	uint64_t pa_of_va_base = p->phys_base - p->virt_base; /* pa = va + this */
+	uint64_t ram_end = p->phys_base + p->mem_size;
+	if (ram_end < p->phys_base || p->entry_va < p->virt_base ||
+	    p->kernel_end < p->virt_base)
+		return "invalid kernel address range";
+
+	uint64_t entry_offset = p->entry_va - p->virt_base;
+	uint64_t adt_offset = p->kernel_end - p->virt_base;
+	if (entry_offset >= p->mem_size || adt_offset > p->mem_size ||
+	    p->adt_size > p->mem_size - adt_offset)
+		return "payload exceeds kernel RAM";
+
+	uint64_t entry_pa = p->phys_base + entry_offset;
+	uint64_t adt_pa = p->phys_base + adt_offset;
+	uint64_t adt_end = adt_pa + p->adt_size;
+	if (adt_end < adt_pa || adt_end > ram_end ||
+	    adt_end > ~(uint64_t)0 - (PAGE_16K - 1))
+		return "payload metadata exceeds kernel RAM";
+	uint64_t ba_pa = (adt_end + PAGE_16K - 1) & ~(PAGE_16K - 1);
+	uint64_t top = ba_pa + PAGE_16K;
+	if (top < ba_pa || top > ram_end)
+		return "boot args exceed kernel RAM";
 
 	/* The payload must not overlap where the kernel goes. */
 	if (rd_end > p->phys_base && rd_start < p->phys_base + p->mem_size)
@@ -521,7 +549,13 @@ const char *loader_boot(uint64_t dtb)
 
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		const struct payload_seg *s = &p->segs[i];
-		uintptr_t dst = s->vmaddr + pa_of_va_base;
+		if (s->vmaddr < p->virt_base || s->file_size > s->vmsize)
+			return "invalid kernel segment";
+		uint64_t seg_offset = s->vmaddr - p->virt_base;
+		if (seg_offset > p->mem_size ||
+		    s->vmsize > p->mem_size - seg_offset)
+			return "kernel segment exceeds kernel RAM";
+		uintptr_t dst = p->phys_base + seg_offset;
 
 		copy64(dst, rd_start + s->file_off, s->file_size);
 		if (s->vmsize > s->file_size)
@@ -531,11 +565,7 @@ const char *loader_boot(uint64_t dtb)
 
 	/* ADT, then boot_args, behind the kernel; everything below
 	 * topOfKernelData is ours. */
-	uintptr_t adt_pa = p->kernel_end + pa_of_va_base;
-
 	copy64(adt_pa, rd_start + p->adt_off, p->adt_size);
-	uintptr_t ba_pa = (adt_pa + p->adt_size + PAGE_16K - 1) & ~(PAGE_16K - 1);
-	uintptr_t top = ba_pa + PAGE_16K;
 
 	zero64(ba_pa, PAGE_16K);
 	volatile struct boot_args *ba = (volatile struct boot_args *)ba_pa;
@@ -552,24 +582,18 @@ const char *loader_boot(uint64_t dtb)
 	ba->Video.v_width = FB_W;
 	ba->Video.v_height = FB_H;
 	ba->Video.v_depth = 32;
-	ba->deviceTreeP = adt_pa - pa_of_va_base;	/* VA: xnu reads it MMU-on */
+	ba->deviceTreeP = p->kernel_end;	/* VA: xnu reads it MMU-on */
 	ba->deviceTreeLength = (uint32_t)p->adt_size;
 	for (int i = 0; i < BOOT_LINE_LENGTH; i++)
 		ba->CommandLine[i] = p->cmdline[i];
 	ba->memSizeActual = p->mem_size;
 
-	/* Stage 2: no XNU jump yet (MEM_SIZE/reserved layout still pending).
-	 * Probe the A73's 16K granule support and print the A53 witness. */
+	/* Probe and launch XNU on the single A73 boot CPU in cluster 0. */
 	stage2_rec_a73.done = 0;
 	stage2_rec_a73.mpidr = 0;
 	stage2_rec_a73.midr = 0;
 	stage2_rec_a73.mmfr0 = 0;
 	stage2_rec_a73.core = 0;
-	stage2_rec_a53.done = 0;
-	stage2_rec_a53.mpidr = 0;
-	stage2_rec_a53.midr = 0;
-	stage2_rec_a53.mmfr0 = 0;
-	stage2_rec_a53.core = 0;
 
 	uintptr_t shim_entry = (uintptr_t)&stage2_entry;
 	uintptr_t phys_base = p->phys_base;
@@ -583,38 +607,40 @@ const char *loader_boot(uint64_t dtb)
 			 phys_base, top);
 
 	con_clear(DARK);
-	con_str("STAGE2", "A73 16K granule probe");
+	con_str("STAGE3", "A73 16K granule probe");
 	con_hex("ENTRY", shim_entry);
 	con_hex("PHYSBASE", phys_base);
 	con_hex("BOOTTOP", top);
 	s2_log("CACHE", "clean PoC, MMU D/I off");
 
-	int a53_alive = s2_start_core("A53", 0x101UL, shim_entry,
-				      &stage2_rec_a53, PMU_C1_CPU1_CFG,
-				      PMU_C1_CPU1_ST, 0, 0);
-	if (a53_alive)
-		s2_show_cpu("A53", &stage2_rec_a53);
-	else
-		s2_log("A53", "NO REGISTER RECORD");
-
-	int a73_alive = s2_start_core("A73", 0UL, shim_entry,
-				      &stage2_rec_a73, PMU_C0_CPU0_CFG,
-				      PMU_C0_CPU0_ST, PMU_C0_SHORTSTOP,
-				      PMU_C0_OPTION);
-	if (a73_alive)
+	if (!s2_start_core("A73", 0UL, shim_entry, &stage2_rec_a73,
+			   PMU_C0_CPU0_CFG, PMU_C0_CPU0_ST,
+			   PMU_C0_SHORTSTOP, PMU_C0_OPTION)) {
 		s2_show_cpu("A73", &stage2_rec_a73);
-	else
-		s2_log("A73", "NO REGISTER RECORD");
-
-	if (a53_alive && a73_alive &&
-	    ((stage2_rec_a73.mmfr0 >> 20) & 0xf) == 1) {
-		band_set(0, GREEN);
-		con_str("STAGE2", "PASS A73 TG16=1");
-	} else {
 		band_set(0, RED);
-		con_str("STAGE2", "FAIL see values above");
+		con_str("STAGE3", "FAIL A73 did not start");
+		for (;;)
+			__asm__ volatile("wfe");
 	}
-	con_str("DONE", "halt; hold power to restart");
+
+	s2_show_cpu("A73", &stage2_rec_a73);
+	if ((stage2_rec_a73.mpidr & 0xffff) != 0 ||
+	    ((stage2_rec_a73.midr >> 4) & 0xfff) != 0xd09 ||
+	    ((stage2_rec_a73.mmfr0 >> 20) & 0xf) != 1) {
+		band_set(0, RED);
+		con_str("STAGE3", "FAIL A73 cluster0 16K probe");
+		for (;;)
+			__asm__ volatile("wfe");
+	}
+
+	band_set(0, GREEN);
+	con_str("STAGE3", "PASS A73 cluster0 TG16=1");
+	con_str("XNU", "launching 16K kernel");
+	stage3_xnu_launch.entry_pa = entry_pa;
+	stage3_xnu_launch.boot_args_pa = ba_pa;
+	__asm__ volatile("dsb sy" ::: "memory");
+	stage3_xnu_launch.ready = 1;
+	__asm__ volatile("dsb sy\n\tsev" ::: "memory");
 	for (;;)
 		__asm__ volatile("wfe");
 }

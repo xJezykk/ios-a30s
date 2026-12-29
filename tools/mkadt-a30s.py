@@ -7,26 +7,24 @@ A30s live FDT (P1 recon, NOTES.md). Usage:
 
   mkadt-a30s.py OUT.adt [--dump] [--qemu]
 
---qemu switches the boot-core reg to 0 for the QEMU virt board: there
-the single TCG vCPU reports Aff1=0/Aff0=0 (mask MPIDR_AFF1|MPIDR_AFF0
-in ml_get_cpu_number), while the phone boot core is P1-measured
-MPIDR=0x80000100 (Aff1=1, Aff0=0). A mismatch trips asserts in
-machine_routines.c on BOTH sides.
+--qemu uses boot-core reg 0 because the single TCG vCPU reports
+Aff1=0/Aff0=0 (masked to MPIDR_AFF1|MPIDR_AFF0 in ml_get_cpu_number).
+On the phone, stage 3 transfers XNU from S-Boot's A53 shim core to the
+cluster-0 A73 at MPIDR 0, so both boot CPUs match the ADT.
 
 Data model differences vs the Qualcomm reference:
-  - single CPU node (P2.0 is single-core; patch 0082 has no SMP IPIs
-    beyond the self-SGI), boot core physical id 0x100 (A73 big cluster,
-    P1 sec_probe-measured MPIDR 0x80000100);
+  - one XNU CPU node: the A73 in cluster 0 (MPIDR 0), reached by the
+    stage-3 handoff after its 16K-granule probe; the shim itself starts
+    on S-Boot's A53 at MPIDR 0x100;
   - GIC-400: /arm-io/gic reg = {GICC 0x12302000+4K, GICD 0x12301000+4K},
     SOC-relative like every /arm-io child (patch 0082 reads exactly
     this layout and optional virtual-timer-intid);
   - virtual timer: FDT `timer` arm,armv8-timer says PPI 11 -> INTID 27,
     CNTFRQ 26 MHz;
   - framebuffer 0xEC000000 720x1560 stride 2880 (SBOOT leaves it up);
-  - kernel RAM home = bank2 0xC0000000-0xF5400000 (cleanest band: no
-    SBOOT/TZ carve-outs like bank1) - dram-base/dram-size report
-    0xC4000000 + 0x31300000 after carving the 1 MiB panic log at
-    0xF5300000..0xF5400000;
+  - kernel RAM home starts at 0xC4000000 and stops below the stock
+    reserved range 0xE0000000-0xE0D00000; the 1 MiB panic log occupies
+    0xDFF00000..0xE0000000 outside XNU's allocatable dram-size;
   - eMMC is the Exynos DW-MMC host at 0x13500000, from Samsung's
     A30s DTS. This ADT entry is for driver discovery; runtime handoff
     state and clocking still need on-device verification.
@@ -36,14 +34,14 @@ import hashlib, os, struct, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adt  # noqa: E402
 
-# Kernel-managed RAM: bank2 usable band; see the module docstring.
+# Keep XNU RAM and its panic log below the reserved band at 0xE0000000.
 PHYS_BASE = 0xc4000000
-MEM_SIZE = 0x1bf00000		# 0xF5400000 (next reserved) - PHYS_BASE - PANIC_LOG_SIZE
-# Panic log buffer, carved off the TOP of the dram range and exposed to
-# XNU as /pram + /chosen/embedded-panic-log-size. Without it the kernel
-# hangs right after "kdp_core zlib memory" (reproduced upstream on QEMU
-# and independently on ios-fajita).
 PANIC_LOG_SIZE = 0x100000
+RAM_END = 0xe0000000
+MEM_SIZE = RAM_END - PHYS_BASE - PANIC_LOG_SIZE
+# Panic log buffer at the top of the usable band, exposed to XNU as /pram
+# and /chosen/embedded-panic-log-size. Without it the kernel hangs right
+# after "kdp_core zlib memory" (reproduced upstream on QEMU and ios-fajita).
 # /arm-io children are relative to this; it must not be 0 (serial_init
 # bails). Exynos peripherals start at 0x10000000 (wdt/PMC/GIC/serial).
 SOC_BASE = 0x01000000
@@ -69,14 +67,14 @@ DWMMC0_IRQ = 178        # DT SPI 146 + the GIC's 32 private interrupts
 A30S_ECID = 0x4133305300000001
 TIMEBASE = 26000000		# CNTFRQ at boot (P1.3), FDT clock-frequency 0x18cba80
 VTIMER_INTID = 27		# FDT timer: type1 PPI 11 (virtual) -> INTID 27
-# cpus=1 for P2.0: boot core only (P1 sec_probe measured the boot MPIDR
-# as 0x80000100 = Aff1 1, Aff0 0 - the big Cortex-A73 cluster). Single
-# CPU = patch 0082 GICv2 self-SGI scope.
+# cpus=1: XNU runs only on the cluster-0 Cortex-A73 at MPIDR 0. S-Boot
+# enters the shim on the A53 at MPIDR 0x100; stage 3 parks that core and
+# hands XNU to the probed A73.
 #
-# --qemu replaces it with 0: QEMU's virt vCPU has all affinities 0, and
+# --qemu also uses 0: QEMU's virt vCPU has all affinities 0, and
 # ml_get_cpu_number() masks MPIDR_EL1 to AFF1|AFF0=0xffff and compares
 # against the raw ADT reg (assert at machine_routines.c:1244).
-BOOT_CORE_PHYS_ID = 0x100
+BOOT_CORE_PHYS_ID = 0x0
 BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
 
 # The iOS userland is the iPhone X (iPhone10,3 / D22AP) IPSW; /product
@@ -118,9 +116,8 @@ def node(name, props=(), children=()):
 
 def build():
     qemu = '--qemu' in sys.argv
-    # Carve the panic log off the top so the kernel never allocates
-    # over it; /pram sits in the 1 MiB hole, below the 0xF5400000
-    # reserved band.
+    # Keep the panic log immediately below the stock reserved band so
+    # neither XNU RAM nor /pram overlaps 0xE0000000-0xE0D00000.
     panic_base = PHYS_BASE + MEM_SIZE
     gicc, gicd = (GICC_QEMU, GICD_QEMU) if qemu else (GICC, GICD)
     boot_core_reg = 0 if qemu else BOOT_CORE_PHYS_ID

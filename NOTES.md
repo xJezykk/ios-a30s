@@ -837,6 +837,25 @@ rd=md0 ignition_level=1 wdt=-1` style; console = sweetfbcon on fb.
   corresponds to `CLKSEL=0x03040000`; with `CLKDIV=4`, the eMMC clock is
   inferred as about 24.98 MHz, below the legacy 26 MHz limit. These rates
   have not been independently measured at XNU entry.
+
+### Stage 3: cluster-0 A73 16K handoff (2026-12-29)
+
+- The shim starts on the S-Boot A53 at MPIDR `0x100`, probes the
+  cluster-0 A73 at MPIDR `0`, and transfers control to XNU there only
+  when MIDR identifies Cortex-A73 and `ID_AA64MMFR0_EL1.TGran16` is `1`.
+  The A53 remains out of XNU; the ADT exposes only the A73 with
+  `cluster-id = 0`, and patch 0092 accepts its boot MPIDR.
+- The new 16K/A73 build omits patches 0083, 0084, 0094, and 0096.
+  Patch 0098 preserves 16K pages, targets Cortex-A73, disables PAN, and
+  replaces the remaining commpage LSE CAS instructions with LL/SC.
+  CI checks compiler flags, the final kernel's LSE scan, patch selection,
+  CPU matching, and the GICv2 self-SGI filter (`2U << 24`).
+- XNU RAM and the separate 1 MiB panic log end at `0xE0000000`; neither
+  overlaps the stock `0xE0000000-0xE0D00000` reserved band. The ADT test
+  checks this boundary and the cluster-0 CPU/GIC properties.
+- Build and handoff remain unverified on hardware. No flash is part of
+  this stage; CI's `out/stage3/a30s-shim-image` is the raw shim+payload,
+  not a Samsung-header Android `boot.img`.
 - `xnu/patches/0088-a30s-dwmmc-emmc.patch` originally added a standalone
   polled PIO block device with its own root-device routing. That standalone
   layout was superseded on 2026-12-26 by the A40-style `a30s_blk.c` +

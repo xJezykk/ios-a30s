@@ -3,6 +3,7 @@
 # accepts (Android boot header v1, 2048-byte pages, load at 0x10008000).
 #   P1 probe (default):   ./build.sh                    -> out/shim-a30s-p1.img
 #   XNU payload build:    ./build.sh PAYLOAD [OUT]      -> out/shim-a30s-p2.img
+#   Compile-only payload: COMPILE_ONLY=1 ./build.sh PAYLOAD -> out/Image-payload
 #   Read-only diagnostics: ./build.sh DIAG [OUT]        -> out/shim-a30s-diag.img
 #   Copy S-Boot header fields from a TWRP boot backup:
 #                         BOOT_TEMPLATE=backup.img ./build.sh PAYLOAD [OUT]
@@ -20,6 +21,7 @@ MODE="boot"
 PAYLOAD="${1:-}"
 OUTIMG="${2:-out/shim-a30s-p2.img}"
 BOOT_TEMPLATE="${BOOT_TEMPLATE:-}"
+COMPILE_ONLY="${COMPILE_ONLY:-0}"
 if [ -n "$BOOT_TEMPLATE" ]; then
 	case "$BOOT_TEMPLATE" in
 		/*) ;;
@@ -90,6 +92,11 @@ else
 	if [ "$MODE" = "boot" ]; then
 		OUTIMG="out/shim-a30s-p1.img"
 	fi
+fi
+
+if [ "$COMPILE_ONLY" = 1 ]; then
+	ls -l "$KIMG"
+	exit 0
 fi
 
 # Empty newc ramdisk (SBOOT likely still wants one; a few dozen bytes).

@@ -2,11 +2,12 @@
 
 ## What this test covers
 
-The A30s XNU build can run on QEMU's ARM64 `virt` machine when the test
-supplies an A30s-derived Apple Device Tree with QEMU's GICv2 addresses and the
-QEMU vCPU's MPIDR. Use `cortex-a53` to exercise the ARMv8.0 page-table path
-required by the Exynos 7904's A53 cores. The verified setup uses QEMU TCG,
-one vCPU, 4 GiB RAM, and `virt,gic-version=2`.
+Legacy 4 KiB A30s XNU builds can run on QEMU's ARM64 `virt` machine when the
+test supplies an A30s-derived Apple Device Tree with QEMU's GICv2 addresses
+and the QEMU vCPU's MPIDR. Use `cortex-a53` for that 4 KiB path. The current
+stage-3 artifact is built for 16 KiB pages and the Cortex-A73; do not use it
+with `cortex-a53`. QEMU does not model the A30s or its A73 handoff, so this
+legacy test does not validate the current 16 KiB stage-3 path.
 
 The `virt` machine does **not** emulate an Exynos 7904, Samsung SBOOT, the
 A30s display controller, or the physical DW-MMC/eMMC. The framebuffer is
